@@ -526,6 +526,7 @@ class ClaudeSyncWorker(QThread):
     context_updated = pyqtSignal(dict)
     diag_report = pyqtSignal(str)                # отчёт кнопки «Обновить сейчас»
     error_status = pyqtSignal(str)               # ошибка опроса активного аккаунта ('' = всё ок)
+    need_login = pyqtSignal(str)                 # 1.3.5: аккаунт Desktop не найден -> открыть окно входа (профиль)
 
     def __init__(self):
         super().__init__()
@@ -756,10 +757,23 @@ class ClaudeSyncWorker(QThread):
                         self.source_name = 'Claude Desktop (файл)'
                         self.session_status.emit(True, 'Claude Desktop (файл)', d_org)
                         _f, _w = estimate_resets(d_org)
+                        _a5 = _load_anchors().get(d_org, {}).get('five', 0)
+                        if not (_a5 and _a5 > time.time() and _f == _a5):
+                            _f = None   # 1.3.5: не показываем угаданный сброс 5ч
                         _iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat() if t else ''
                         self.usage_fetched.emit({'five_hour': {'utilization': d_u.get('fh', 0), 'resets_at': _iso(_f)},
                                                  'seven_day': {'utilization': d_u.get('sd', 0), 'resets_at': _iso(_w)}, '_file': True, '_ts': d_t})
                         self.error_status.emit('~' + time.strftime('%H:%M', time.localtime(d_t)))
+                        if getattr(self, '_login_asked', None) != d_org:
+                            self._login_asked = d_org
+                            used = {s.get('port') for s in self.all_sessions}
+                            prs = load_cdp_profiles()
+                            free = next((x for x in prs if x['port'] not in used), None)
+                            if not free:
+                                free = {'port': 9222 + 8 * len(prs) + 8, 'profile': 'ClaudeWidget%d' % (len(prs) + 1)}
+                                save_cdp_profiles(prs + [free])
+                            log_debug(f'Claude: аккаунт Desktop {d_org[:8]} без входа -> окно входа {free}')
+                            self.need_login.emit(free['profile'])
                     if self._report_pending and last_scan_time:
                         self._report_pending = False
                         self.diag_report.emit(self._build_report(None))
@@ -1365,7 +1379,7 @@ class AntigravitySyncWorker(QThread):
 
                 # Connect via WebSocket and evaluate
                 try:
-                    ws = websocket.create_connection(ws_url, suppress_origin=True)
+                    ws = websocket.create_connection(ws_url, suppress_origin=True, timeout=15)
                     js_code = """
                     (async () => {
                       const rootEl = document.getElementById('root');
@@ -1404,12 +1418,30 @@ class AntigravitySyncWorker(QThread):
                           }
                         }
                         
-                        if (node.child) walk(node.child);
-                        if (foundClient) return;
-                        if (node.sibling) walk(node.sibling);
+                        // Antigravity 2.39+: клиент лежит в состоянии хуков (memoizedState), а не в props
+                        const isCli = (v) => v && typeof v === 'object' && typeof v.retrieveUserQuotaSummary === 'function';
+                        const probe = (v, d) => {
+                          if (!v || typeof v !== 'object' || d > 2) return null;
+                          if (isCli(v)) return v;
+                          try { if (isCli(v._lsClient)) return v._lsClient; } catch (e) {}
+                          let ks = [];
+                          try { ks = Object.keys(v).slice(0, 30); } catch (e) {}
+                          for (const k of ks) { let r = null; try { r = probe(v[k], d + 1); } catch (e) {} if (r) return r; }
+                          return null;
+                        };
+                        let hs = node.memoizedState, hi = 0;
+                        while (hs && hi < 40 && !foundClient) {
+                          const r = probe(hs.memoizedState, 0);
+                          if (r) { foundNode = node; foundClient = r; return; }
+                          hs = hs.next; hi++;
+                        }
+                        if (node.child) stack.push(node.child);
+                        if (node.sibling) stack.push(node.sibling);
                       };
                       
-                      walk(fiber);
+                      const stack = [fiber];
+                      let steps = 0;
+                      while (stack.length && !foundClient && steps < 300000) { walk(stack.pop()); steps++; }
                       
                       if (!foundClient) return { error: "Could not find node with agentClient" };
                       
@@ -3022,6 +3054,7 @@ class UniversalBudgetWidget(QWidget):
             self.sync_worker.sessions_updated.connect(self._on_sessions_updated)
             self.sync_worker.diag_report.connect(self._on_diag_report)
             self.sync_worker.error_status.connect(self._on_error_status)
+            self.sync_worker.need_login.connect(self._widget_chrome_show)
             self.available_sessions = []
         self.sync_worker.session_status.connect(self._on_session_status_changed)
         self.sync_worker.usage_fetched.connect(self._on_usage_fetched)

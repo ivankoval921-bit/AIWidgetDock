@@ -6,7 +6,7 @@ import sys, os, re, json, time, glob, csv, threading, subprocess, importlib.util
 from datetime import datetime
 
 APP = 'AIWidgetDock'
-VERSION = '1.3.4'
+VERSION = '1.3.8'
 REPO = 'ivankoval921-bit/AIWidgetDock'
 DATA = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 os.makedirs(os.path.join(DATA, 'engine'), exist_ok=True)
@@ -452,6 +452,11 @@ class Engine:
             w.usage_fetched.connect(lambda d, k=key: self.on_usage(k, d))
             w.start()
             self.workers[key] = w
+            self._beat = getattr(self, '_beat', {}); self._beat[key] = time.time()
+            try:
+                w.session_status.connect(lambda *a_, k=key: self._beat.__setitem__(k, time.time()))
+            except Exception:
+                pass
             log('engine started: ' + key)
         except Exception as e:
             log('engine %s: %r' % (key, e))
@@ -617,7 +622,30 @@ class Engine:
             a.ctx_max = int(d.get('limit') or 0) or None
         self.bus.changed.emit()
 
+    def watchdog(self):
+        """1.3.6: если поток данных молчит >90 с, умер, или ПК проснулся после сна - перезапуск потока."""
+        now = time.time()
+        last = getattr(self, '_wd_ts', now)
+        self._wd_ts = now
+        woke = now - last > 60   # таймер 15 с пропустил минуту+ = был сон/гибернация
+        beat = getattr(self, '_beat', {})
+        for key in list(self.workers):
+            if key == 'claude':
+                continue   # у Claude свой цикл без регулярных сигналов
+            w = self.workers[key]
+            dead = False
+            try:
+                dead = not w.isRunning()
+            except Exception:
+                pass
+            silent = now - beat.get(key, now) > 90
+            if woke or dead or silent:
+                log('watchdog: restart %s (woke=%s dead=%s silent=%s)' % (key, woke, dead, silent))
+                self.stop(key)
+                self.start(key)
+
     def on_usage(self, key, d):
+        self._beat = getattr(self, '_beat', {}); self._beat[key] = time.time()
         a = self.st[key]
         try:
             if key == 'claude':
@@ -709,7 +737,35 @@ def fmt_left(ts):
 
 
 def fmt_date(ts):
-    return datetime.fromtimestamp(ts).strftime('%d.%m %Hч') if ts else ''
+    return datetime.fromtimestamp(ts).strftime('%d.%m %H:%M') if ts else ''
+
+
+def cd_parts(ts):
+    """1.3.7: обратный отсчёт до сброса сессии: ('2ч 59м', '12') - секунды рисуются мелко."""
+    s = int(ts - time.time())
+    if s <= 0:
+        return ('0м', '')
+    h, m, sec = s // 3600, (s % 3600) // 60, s % 60
+    if h >= 48:
+        return ('%dд %dч' % (h // 24, h % 24), '')
+    return (('%dч %02dм' % (h, m)) if h else ('%dм' % m), '%02d' % sec)
+
+
+def small_font(f):
+    sf = QFont(f)
+    sz = f.pointSizeF()
+    if sz > 0:
+        sf.setPointSizeF(max(5.0, sz * 0.68))
+    else:
+        sf.setPixelSize(max(6, int(f.pixelSize() * 0.68)))
+    return sf
+
+
+def seg_w(fm, f, seg, norm=lambda t: t):
+    t, _, blk = seg
+    if isinstance(blk, tuple):   # живой отсчёт: место под '  88ч 88м' + мелкие '88'
+        return fm.horizontalAdvance(('  ' if t else '') + '88ч 88м ') + QFontMetrics(small_font(f)).horizontalAdvance('88')
+    return fm.horizontalAdvance(norm(t))
 
 
 # ---------- окно подробностей ----------
@@ -1053,6 +1109,10 @@ class Dock(QWidget):
     def guard(self):
         """Страж раз в 15 с: виджет на экране и поверх окон; если проверка процессов зависла — сбросить её."""
         try:
+            self.engine.watchdog()
+        except Exception as e:
+            log('watchdog: %r' % e)
+        try:
             if self._proc_busy and time.time() - self._last_proc_ok > 60:
                 log('guard: process check stuck, reset'); self._proc_busy = False
             if self._read_busy and time.time() - getattr(self, '_read_start', 0) > 120:
@@ -1248,7 +1308,7 @@ class Dock(QWidget):
         short = self.ui('time_short')
         lim = []
 
-        def one(pct, extra):
+        def one(pct, extra, cd=None):
             c = zone_color(pct) if pct is not None else self.GREY
             parts = []
             if self.ui('pct'):
@@ -1256,11 +1316,14 @@ class Dock(QWidget):
             if extra:
                 parts.append(extra)
             t = '  '.join(parts)
-            return (c, [(t, c, False)] if (t and not only) else [], None, pct, 'lim')
+            segs = [(t, c, False)] if (t and not only) else []
+            if cd and not only:
+                segs.append(('  ' if t else '', c, ('cd', cd)))
+            return (c, segs, None, pct, 'lim')
         if self.ui('session'):
-            lim.append(one(a.s_pct, (fmt_short(a.s_reset) if short else fmt_left(a.s_reset)) if (self.ui('time') and a.s_reset) else ''))
+            lim.append(one(a.s_pct, '', a.s_reset if (self.ui('time') and a.s_reset) else None))
         if self.ui('week'):
-            lim.append(one(a.w_pct, (datetime.fromtimestamp(a.w_reset).strftime('%d.%m') if short else fmt_date(a.w_reset)) if (self.ui('date') and a.w_reset) else ''))
+            lim.append(one(a.w_pct, fmt_date(a.w_reset) if (self.ui('date') and a.w_reset) else ''))
         cache_on, tok_on = self.ui('cache'), self.ui('tokens')
         ci = self.chat_info(a) if (self.ui('chat') and (cache_on or tok_on)) else None
         chat = []
@@ -1342,9 +1405,9 @@ class Dock(QWidget):
                     if not segs and not has_bar:
                         continue
                     if segs and ci and ci['state'] and kind in ('chat', 'cache') and self.ui('cache'):   # место под самый длинный вариант «ХОД! 8:88»
-                        tw = max(fm.horizontalAdvance('ХОД! 8:88'), fm.horizontalAdvance(norm(segs[0][0]))) + sum(fm.horizontalAdvance(norm(t)) for t, _, _ in segs[1:])
+                        tw = max(fm.horizontalAdvance('ХОД! 8:88'), fm.horizontalAdvance(norm(segs[0][0]))) + sum(seg_w(fm, f, sg, norm) for sg in segs[1:])
                     else:
-                        tw = sum(fm.horizontalAdvance(norm(t)) for t, _, _ in segs)
+                        tw = sum(seg_w(fm, f, sg, norm) for sg in segs)
                     if segs and dot_on:
                         tw += dot + int(4 * k)
                     rh = lh + (int(5 * k) if (has_bar and bpos == 'below') else 0)
@@ -1412,7 +1475,7 @@ class Dock(QWidget):
         for d in list(self._det.values()):   # открытые подробности обновляются вместе с данными (только если что-то изменилось)
             safe_call(d.build)
         if self._ready:   # окно видно, только пока запущен хоть один ИИ; без ИИ живёт в трее и появится само
-            want = ((bool(act) and self._active_ai()) or self._force_show) and not self._user_hidden
+            want = ((bool(act) and self._active_ai()) or self._force_show or not self.cfg.get('hide_min', True)) and not self._user_hidden
             if want and not self.isVisible():
                 self.show(); self.ensure_on_screen(); self.raise_()
             elif not want and self.isVisible():
@@ -1457,7 +1520,15 @@ class Dock(QWidget):
                 base = ry + (lh + fm.ascent() - fm.descent()) / 2
                 for txt, tcol, blk in segs:
                     cc = adj(tcol)
-                    if blk and not blink_on:
+                    if isinstance(blk, tuple):   # 1.3.7: живой отсчёт до сброса, секунды мелко
+                        mn, sc = cd_parts(blk[1])
+                        mt = txt + mn + ' '
+                        p.setPen(cc); p.drawText(int(tx), int(base), mt); tx += fm.horizontalAdvance(mt)
+                        if sc:
+                            sf = small_font(f); p.setFont(sf); p.setPen(cc)
+                            p.drawText(int(tx), int(base), sc); tx += QFontMetrics(sf).horizontalAdvance(sc); p.setFont(f)
+                        continue
+                    if blk is True and not blink_on:
                         cc.setAlpha(70)
                     if bg == 'none':   # без фона — тёмный контур, чтобы цифры читались на любых обоях
                         path = QPainterPath(); path.addText(tx, base, f, txt)
