@@ -2,11 +2,11 @@
 """AIWidgetDock — компактный виджет лимитов ИИ (Claude, Codex, Antigravity, Grok).
 Один блок: строка ИИ появляется, только пока его программа запущена.
 Движок чтения лимитов — тот же, что у виджетов DesktopClaudeWidget (engine.py)."""
-import sys, os, re, json, time, glob, csv, threading, subprocess, importlib.util, urllib.request, tempfile, shutil
+import sys, os, re, html, json, time, glob, csv, threading, subprocess, importlib.util, urllib.request, tempfile, shutil
 from datetime import datetime
 
 APP = 'AIWidgetDock'
-VERSION = '1.3.8'
+VERSION = '1.3.11'
 REPO = 'ivankoval921-bit/AIWidgetDock'
 DATA = os.path.join(os.environ.get('APPDATA', os.path.expanduser('~')), APP)
 os.makedirs(os.path.join(DATA, 'engine'), exist_ok=True)
@@ -17,8 +17,10 @@ LOG_FILE = os.path.join(DATA, 'dock.log')
 
 from PyQt6.QtCore import Qt, QTimer, QRectF, QPointF, QObject, pyqtSignal
 from PyQt6.QtGui import QPainter, QColor, QFont, QPixmap, QPen, QPainterPath, QFontMetrics, QIcon
-from PyQt6.QtWidgets import (QApplication, QWidget, QMenu, QDialog, QVBoxLayout, QHBoxLayout, QLabel, QComboBox,
-                             QSlider, QCheckBox, QPushButton, QFormLayout, QMessageBox, QTextBrowser, QSystemTrayIcon, QSpinBox, QInputDialog)
+from PyQt6.QtWidgets import (QApplication, QWidget, QMenu, QDialog, QVBoxLayout, QHBoxLayout, QGridLayout,
+                             QLabel, QComboBox, QSlider, QCheckBox, QPushButton, QFormLayout, QMessageBox,
+                             QTextBrowser, QSystemTrayIcon, QSpinBox, QInputDialog, QTabWidget, QFrame,
+                             QButtonGroup, QSizePolicy)
 
 
 def log(m):
@@ -34,7 +36,7 @@ def log(m):
 DEFAULTS = {'font': 'Segoe UI', 'bold': False, 'italic': False, 'upper': False, 'size': 12, 'scale': 100,
             'icon': 18, 'bg': 'black', 'bg_alpha': 85, 'x': -1, 'y': -1, 'first_run': True,
             'show': {'claude': True, 'codex': True, 'antigravity': True, 'grok': True},
-            'chat_line': True, 'sound': True,
+            'chat_line': True, 'sound': True, 'cache_notify': True, 'ctx_notify': True, 'hide_min': False,
             'chat_limit': {'claude': 400, 'codex': 400, 'antigravity': 500, 'grok': 400},
             'ttl': {'claude': 'auto', 'codex': 'auto'}, 'autostart_init': False, 'lnk_made': False, 'ui': {}, 'no_auto_update': False}
 TTLS = [('Авто', 'auto'), ('5 минут', '300'), ('10 минут', '600'), ('1 час', '3600')]
@@ -320,7 +322,39 @@ def listen_pids(ports):
         v = arr[base + 2]
         if (((v & 0xFF) << 8) | ((v >> 8) & 0xFF)) in ports:
             res.add(arr[base + 5])
+    # 1.3.11: браузер мог сесть на [::1] (IPv6)
+    size = wintypes.DWORD(0)
+    f(None, ctypes.byref(size), False, 23, 3, 0)
+    buf = ctypes.create_string_buffer(size.value + 128)
+    size = wintypes.DWORD(size.value + 128)
+    if f(buf, ctypes.byref(size), False, 23, 3, 0) == 0:
+        arr = ctypes.cast(buf, ctypes.POINTER(ctypes.c_ulong))
+        for i in range(arr[0]):
+            base = 1 + 14 * i
+            v = arr[base + 5]
+            if (((v & 0xFF) << 8) | ((v >> 8) & 0xFF)) in ports:
+                res.add(arr[base + 13])
     return res
+
+
+def hide_port_windows(port):
+    """Спрятать окна браузера виджета после входа (сам браузер работает дальше)."""
+    import ctypes
+    from ctypes import wintypes
+    pids = listen_pids({int(port)}); u = ctypes.windll.user32
+    if not pids:
+        return
+    WNDENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def cb(hwnd, _):
+        pid = wintypes.DWORD(); u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        if pid.value in pids and u.IsWindowVisible(hwnd):
+            cls = ctypes.create_unicode_buffer(64); u.GetClassNameW(hwnd, cls, 64)
+            if cls.value.startswith('Chrome_WidgetWin'):
+                u.SetWindowPos(hwnd, 0, -32000, -32000, 0, 0, 0x0001 | 0x0004 | 0x0010)
+                u.ShowWindow(hwnd, 0)
+        return True
+    u.EnumWindows(WNDENUM(cb), 0)
 
 
 def hide_bridge_windows(ports):
@@ -651,7 +685,7 @@ class Engine:
             if key == 'claude':
                 fh, sd = d.get('five_hour') or {}, d.get('seven_day') or {}
                 if fh or sd:
-                    a.s_pct = float(fh.get('utilization') or 0); a.s_reset = iso_ts(fh.get('resets_at'))
+                    a.s_pct = None if d.get('_five_unknown') else float(fh.get('utilization') or 0); a.s_reset = iso_ts(fh.get('resets_at'))
                     a.w_pct = float(sd.get('utilization') or 0); a.w_reset = iso_ts(sd.get('resets_at'))
                     a.source = 'claude api'
                     if d.get('_file'):
@@ -858,49 +892,296 @@ class Details(QWidget):
         super().closeEvent(e)
 
 
+def _ensure_ui_icons():
+    """Создаёт крошечные иконки галочки и стрелки в %APPDATA%\\AIWidgetDock для чётких чекбоксов и списков."""
+    chk = os.path.join(DATA, 'ui_check.png')
+    arr = os.path.join(DATA, 'ui_arrow.png')
+    try:
+        if not os.path.exists(chk):
+            pm = QPixmap(14, 14); pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor('#FFFFFF'), 2.0, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawLine(QPointF(3.0, 7.2), QPointF(5.8, 10.2))
+            p.drawLine(QPointF(5.8, 10.2), QPointF(11.0, 4.0))
+            p.end(); pm.save(chk, 'PNG')
+        if not os.path.exists(arr):
+            pm = QPixmap(12, 12); pm.fill(Qt.GlobalColor.transparent)
+            p = QPainter(pm); p.setRenderHint(QPainter.RenderHint.Antialiasing)
+            p.setPen(QPen(QColor('#94A3B8'), 1.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            p.drawLine(QPointF(2.5, 4.5), QPointF(6.0, 8.0))
+            p.drawLine(QPointF(6.0, 8.0), QPointF(9.5, 4.5))
+            p.end(); pm.save(arr, 'PNG')
+    except Exception:
+        pass
+    return chk.replace('\\', '/'), arr.replace('\\', '/')
+
+
+def dialog_qss():
+    chk, arr = _ensure_ui_icons()
+    return """
+QDialog { background: #14171D; color: #E6EAF2; font-family: "Segoe UI"; font-size: 13px; }
+QLabel { color: #E6EAF2; background: transparent; }
+QLabel#title { font-size: 17px; font-weight: 600; color: #F8FAFC; }
+QLabel#subtitle { font-size: 12px; color: #8B949E; }
+QLabel#secTitle { font-size: 11px; font-weight: 700; color: #94A3B8; text-transform: uppercase; letter-spacing: 0.5px; }
+QLabel#muted { font-size: 11px; color: #8B949E; }
+QLabel#badge { background: #222733; border: 1px solid #303746; border-radius: 6px; padding: 2px 10px; font-size: 11px; color: #9FB0C7; }
+QFrame#card { background: #1B1F28; border: 1px solid #2A3140; border-radius: 10px; }
+QFrame#infoBanner { background: #162235; border: 1px solid #26426B; border-radius: 8px; }
+QTabWidget::pane { border: 1px solid #2A3140; border-radius: 10px; background: #1B1F28; top: -1px; padding: 4px; }
+QTabBar::tab { background: #14171D; color: #8B949E; border: 1px solid transparent; padding: 7px 14px; margin-right: 4px; border-top-left-radius: 8px; border-top-right-radius: 8px; font-weight: 500; }
+QTabBar::tab:selected { background: #1B1F28; color: #F8FAFC; border: 1px solid #2A3140; border-bottom-color: #1B1F28; }
+QTabBar::tab:hover:!selected { color: #CBD5E1; background: #191D26; }
+QComboBox, QSpinBox { background: #13161C; color: #F1F5F9; border: 1px solid #2F3748; border-radius: 6px; padding: 5px 10px; min-height: 22px; }
+QComboBox:hover, QSpinBox:hover { border-color: #4B5B78; }
+QComboBox:focus, QSpinBox:focus { border-color: #3B82F6; }
+QComboBox::drop-down { border: none; width: 24px; }
+QComboBox::down-arrow { image: url("__ARR__"); width: 12px; height: 12px; }
+QComboBox QAbstractItemView { background: #1B1F28; color: #F1F5F9; border: 1px solid #303746; selection-background-color: #2563EB; }
+QCheckBox { spacing: 8px; color: #E2E8F0; padding: 2px 0; }
+QCheckBox:disabled { color: #5B6472; }
+QCheckBox::indicator { width: 16px; height: 16px; border-radius: 4px; border: 1px solid #3E485C; background: #12151B; }
+QCheckBox::indicator:hover { border-color: #60A5FA; }
+QCheckBox::indicator:checked { background: #2563EB; border-color: #3B82F6; image: url("__CHK__"); }
+QPushButton { background: #232936; color: #E2E8F0; border: 1px solid #343D4F; border-radius: 7px; padding: 6px 14px; font-weight: 500; }
+QPushButton:hover { background: #2B3242; border-color: #4B5770; }
+QPushButton:pressed { background: #1E232E; }
+QPushButton#primary { background: #2563EB; color: #FFFFFF; border: 1px solid #3B82F6; font-weight: 600; }
+QPushButton#primary:hover { background: #1D4ED8; }
+QPushButton#seg { background: #13161C; color: #94A3B8; border: 1px solid #2C3444; border-radius: 6px; padding: 5px 10px; font-size: 12px; }
+QPushButton#seg:hover { color: #E2E8F0; border-color: #475569; }
+QPushButton#seg:checked { background: #1E3A5F; color: #FFFFFF; border: 1px solid #3B82F6; font-weight: 600; }
+QPushButton#seg:disabled { color: #475569; background: #111318; border-color: #202530; }
+QSlider::groove:horizontal { height: 5px; background: #2A3140; border-radius: 2px; }
+QSlider::sub-page:horizontal { background: #3B82F6; border-radius: 2px; }
+QSlider::handle:horizontal { width: 14px; height: 14px; margin: -5px 0; border-radius: 7px; background: #F8FAFC; border: 2px solid #3B82F6; }
+""".replace('__CHK__', chk).replace('__ARR__', arr)
+
+
+class PreviewCanvas(QWidget):
+    """Живой предпросмотр виджета: рисует миниатюру тем же движком, что и сам Dock."""
+    def __init__(self, dock, mode='demo', size_label=None):
+        super().__init__()
+        self.dock = dock; self.mode = mode; self.size_label = size_label
+        self.setMinimumHeight(112)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.refresh_size()
+
+    def refresh_size(self):
+        if self.size_label is None:
+            return
+        states = [self.dock.st[k] for k in self.dock.ORDER if self.dock.st[k].running] if self.mode == 'live' else self._demo_states()
+        w, h, _, _ = self.dock.compute_layout(states)
+        self.size_label.setText('%d × %d px' % (int(w), int(h)))
+
+    def _demo_states(self):
+        now = time.time()
+        specs = [
+            ('claude', 'Claude', 24.0, now + 2 * 3600 + 44 * 60 + 18, 41.0, now + 3 * 86400, 187000, now - 360, 3600, None, None),
+            ('codex', 'Codex', 62.0, now + 1 * 3600 + 15 * 60 + 42, 18.0, now + 5 * 86400, 315000, now - 480, 600, None, None),
+            ('antigravity', 'Antigravity', 8.0, now + 4 * 3600 + 5 * 60, 12.0, now + 6 * 86400, None, 0.0, 0, 120000, 1000000),
+        ]
+        out = []
+        for k, t, sp, sr, wp, wr, cu, ct, cttl, xused, xmax in specs:
+            if not self.dock.cfg['show'].get(k, True):
+                continue
+            a = AIState(k, t, self.dock.st[k].icon)
+            a.running = True; a.s_pct = sp; a.s_reset = sr; a.w_pct = wp; a.w_reset = wr
+            a.ch_used = cu; a.ch_ts = ct; a.ch_ttl = cttl; a.ctx_used = xused; a.ctx_max = xmax
+            out.append(a)
+        if not out:
+            k, t, sp, sr, wp, wr, cu, ct, cttl, xused, xmax = specs[0]
+            a = AIState(k, t, self.dock.st[k].icon)
+            a.running = True; a.s_pct = sp; a.s_reset = sr; a.w_pct = wp; a.w_reset = wr
+            a.ch_used = cu; a.ch_ts = ct; a.ch_ttl = cttl
+            out.append(a)
+        return out
+
+    def set_mode(self, mode):
+        self.mode = mode; self.update()
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        r = self.rect().adjusted(1, 1, -1, -1)
+        th = self.dock.theme()
+        bg_c = QColor(208, 214, 224) if th.get('darken') else QColor(18, 22, 30)
+        dot_c = QColor(180, 188, 200) if th.get('darken') else QColor(36, 43, 56)
+        path = QPainterPath(); path.addRoundedRect(QRectF(r), 8, 8)
+        p.fillPath(path, bg_c); p.setPen(QPen(QColor('#2E3748'), 1)); p.drawPath(path)
+        p.save(); p.setClipPath(path)
+        p.setPen(dot_c)
+        for gx in range(12, r.width(), 16):
+            for gy in range(12, r.height(), 16):
+                p.drawPoint(gx, gy)
+        if self.mode == 'live':
+            states = [self.dock.st[k] for k in self.dock.ORDER if self.dock.st[k].running]
+        else:
+            states = self._demo_states()
+        w, h, cells, seps = self.dock.compute_layout(states)
+        if self.size_label is not None:
+            self.size_label.setText('%d × %d px' % (int(w), int(h)))
+        avail_w = max(40, r.width() - 24); avail_h = max(30, r.height() - 16)
+        sc = min(1.0, avail_w / max(1.0, w), avail_h / max(1.0, h))
+        p.translate(r.center().x() - w * sc / 2.0, r.center().y() - h * sc / 2.0)
+        if sc < 0.999:
+            p.scale(sc, sc)
+        self.dock.draw_widget_body(p, w, h, cells, seps, blink_on=True)
+        p.restore()
+
+
 # ---------- настройки ----------
 class Settings(QDialog):
-    def __init__(self, dock):
-        super().__init__(dock)
+    def __init__(self, dock, parent=None):
+        super().__init__(parent or dock)
         self.dock = dock; c = dock.cfg
         self.setWindowTitle('AIWidgetDock — настройки')
-        f = QFormLayout(self)
-        self.font = QComboBox(); self.font.addItems(FONTS); self.font.setCurrentText(c['font']); f.addRow('Шрифт', self.font)
+        self.setMinimumWidth(720)
+        self.setStyleSheet(dialog_qss())
+
+        root = QVBoxLayout(self); root.setContentsMargins(16, 14, 16, 14); root.setSpacing(12)
+        hdr = QHBoxLayout()
+        ht = QVBoxLayout(); ht.setSpacing(2)
+        t1 = QLabel('Настройки виджета'); t1.setObjectName('title')
+        t2 = QLabel('Внешний вид, сигналы кэша и поведение на экране'); t2.setObjectName('subtitle')
+        ht.addWidget(t1); ht.addWidget(t2)
+        hdr.addLayout(ht, 1)
+        if parent is None:
+            b_view = QPushButton('Конструктор вида…'); b_view.clicked.connect(self._open_builder)
+            hdr.addWidget(b_view)
+        root.addLayout(hdr)
+
+        self.tabs = QTabWidget(); self.tabs.setUsesScrollButtons(False); root.addWidget(self.tabs)
+
+        # --- Вкладка 1: Вид и шрифт ---
+        t_vis = QWidget(); vl = QVBoxLayout(t_vis); vl.setContentsMargins(12, 12, 12, 12); vl.setSpacing(10)
+        p_head = QHBoxLayout()
+        plab = QLabel('ПРЕДПРОСМОТР'); plab.setObjectName('secTitle'); plab.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self._sz_badge = QLabel(''); self._sz_badge.setObjectName('badge'); self._sz_badge.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        p_head.addWidget(plab); p_head.addStretch(1); p_head.addWidget(self._sz_badge)
+        vl.addLayout(p_head)
+        self.preview = PreviewCanvas(dock, 'demo', self._sz_badge); self.preview.setFixedHeight(112)
+        vl.addWidget(self.preview)
+
+        grid = QHBoxLayout(); grid.setSpacing(10)
+        c1 = QFrame(); c1.setObjectName('card'); f1 = QFormLayout(c1); f1.setContentsMargins(12, 10, 12, 10); f1.setSpacing(8)
+        l1 = QLabel('ТЕКСТ И РАЗМЕР'); l1.setObjectName('secTitle'); f1.addRow(l1)
+        self.font = QComboBox(); self.font.addItems(FONTS); self.font.setCurrentText(c['font']); f1.addRow('Шрифт', self.font)
         self.bold = QCheckBox('Жирный'); self.bold.setChecked(c['bold'])
         self.ital = QCheckBox('Курсив'); self.ital.setChecked(c['italic'])
         self.upper = QCheckBox('ПРОПИСНЫЕ'); self.upper.setChecked(c['upper'])
-        h = QHBoxLayout()
+        h_sty = QHBoxLayout(); h_sty.setSpacing(10)
         for x in (self.bold, self.ital, self.upper):
-            h.addWidget(x)
-        f.addRow('Начертание', h)
+            h_sty.addWidget(x)
+        f1.addRow('Стиль', h_sty)
 
-        def sl(lo, hi, val):
-            s = QSlider(Qt.Orientation.Horizontal); s.setRange(lo, hi); s.setValue(int(val)); s.valueChanged.connect(self.apply); return s
-        self.size = sl(9, 16, c['size']); f.addRow('Размер текста', self.size)
-        self.scale = sl(70, 200, c['scale']); f.addRow('Масштаб виджета, %', self.scale)
-        self.icon = sl(12, 32, c['icon']); f.addRow('Значки', self.icon)
-        self.bg = QComboBox(); self.bg.addItems(['Чёрный', 'Полупрозрачный', 'Без фона (только цифры и значки)'])
-        self.bg.setCurrentIndex({'black': 0, 'semi': 1, 'none': 2}.get(c['bg'], 0)); f.addRow('Фон', self.bg)
-        self.alpha = sl(0, 100, c['bg_alpha']); f.addRow('Плотность фона, %', self.alpha)
-        self.chat_cb = QCheckBox('Строка чата: токены и кэш'); self.chat_cb.setChecked(c.get('chat_line', True)); self.chat_cb.toggled.connect(self.apply); f.addRow('', self.chat_cb)
-        self.snd_cb = QCheckBox('Звуковой сигнал (кэш остывает / чат заполнен)'); self.snd_cb.setChecked(c.get('sound', True)); self.snd_cb.toggled.connect(self.apply); f.addRow('', self.snd_cb)
-        for k, t in (('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Antigravity'), ('grok', 'Grok')):
-            sb = QSpinBox(); sb.setRange(50, 2000); sb.setSingleStep(50); sb.setSuffix(' тыс.')
-            sb.setValue(int(c.get('chat_limit', {}).get(k, DEFAULTS['chat_limit'][k]))); sb.valueChanged.connect(self.apply)
-            setattr(self, 'lim_' + k, sb); f.addRow('Предел чата: ' + t, sb)
-        for k, t in (('claude', 'Claude'), ('codex', 'Codex')):
+        def sl_row(form, label, lo, hi, val, suffix):
+            box = QHBoxLayout(); box.setSpacing(8)
+            s = QSlider(Qt.Orientation.Horizontal); s.setRange(lo, hi); s.setValue(int(val))
+            v = QLabel('%d%s' % (int(val), suffix)); v.setMinimumWidth(46); v.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+            s.valueChanged.connect(lambda x, lbl=v, sf=suffix: (lbl.setText('%d%s' % (x, sf)), self.apply()))
+            box.addWidget(s, 1); box.addWidget(v)
+            form.addRow(label, box)
+            return s
+
+        self.size = sl_row(f1, 'Размер текста', 9, 16, c['size'], ' px')
+        self.scale = sl_row(f1, 'Масштаб', 70, 200, c['scale'], '%')
+        self.icon = sl_row(f1, 'Значки', 12, 32, c['icon'], ' px')
+        grid.addWidget(c1, 3)
+
+        c2 = QFrame(); c2.setObjectName('card'); f2 = QFormLayout(c2); f2.setContentsMargins(12, 10, 12, 10); f2.setSpacing(8)
+        l2 = QLabel('ФОН ПАНЕЛИ'); l2.setObjectName('secTitle'); f2.addRow(l2)
+        self.bg = QComboBox(); self.bg.addItems(['Чёрный', 'Полупрозрачный', 'Без фона (только текст)'])
+        self.bg.setCurrentIndex({'black': 0, 'semi': 1, 'none': 2}.get(c['bg'], 0)); f2.addRow('Режим', self.bg)
+        self.alpha = sl_row(f2, 'Плотность', 0, 100, c['bg_alpha'], '%')
+        hint_bg = QLabel('В режиме «Без фона» текст обводится тёмным контуром, чтобы читаться на любых обоях.')
+        hint_bg.setObjectName('muted'); hint_bg.setWordWrap(True); f2.addRow(hint_bg)
+        grid.addWidget(c2, 2)
+        vl.addLayout(grid)
+        vl.addStretch(1)
+        self.tabs.addTab(t_vis, 'Вид и шрифт')
+
+        # --- Вкладка 2: Кэш, чат и сигналы ---
+        t_sig = QWidget(); sl = QVBoxLayout(t_sig); sl.setContentsMargins(12, 12, 12, 12); sl.setSpacing(10)
+        ban = QFrame(); ban.setObjectName('infoBanner'); bl = QVBoxLayout(ban); bl.setContentsMargins(12, 8, 12, 8)
+        bt = QLabel('Кэш Claude живёт 5 минут или 1 час. Если до его остывания отправить любой запрос (хоть точку «.»), '
+                    'Claude не перечитывает весь чат заново и не теряет контекст. Каждое предупреждение ниже можно включать и отключать.')
+        bt.setWordWrap(True); bt.setStyleSheet('color:#BFDBFE;font-size:12px'); bl.addWidget(bt)
+        sl.addWidget(ban)
+
+        cs1 = QFrame(); cs1.setObjectName('card'); cs1l = QVBoxLayout(cs1); cs1l.setContentsMargins(12, 10, 12, 10); cs1l.setSpacing(6)
+        ls1 = QLabel('СИГНАЛЫ И УВЕДОМЛЕНИЯ'); ls1.setObjectName('secTitle'); cs1l.addWidget(ls1)
+        self.chat_cb = QCheckBox('Показывать блок чата (токены и таймер кэша)'); self.chat_cb.setChecked(c.get('chat_line', True)); self.chat_cb.toggled.connect(self.apply); cs1l.addWidget(self.chat_cb)
+        self.cnot_cb = QCheckBox('Уведомлять при остывании кэша (напомнить отправить «.» до сброса)'); self.cnot_cb.setChecked(c.get('cache_notify', True)); self.cnot_cb.toggled.connect(self.apply); cs1l.addWidget(self.cnot_cb)
+        self.xnot_cb = QCheckBox('Уведомлять при заполнении контекста (пора в новый чат)'); self.xnot_cb.setChecked(c.get('ctx_notify', True)); self.xnot_cb.toggled.connect(self.apply); cs1l.addWidget(self.xnot_cb)
+        snd_row = QHBoxLayout()
+        self.snd_cb = QCheckBox('Звуковой сигнал (писк) при напоминаниях'); self.snd_cb.setChecked(c.get('sound', True)); self.snd_cb.toggled.connect(self.apply)
+        b_snd = QPushButton('Проверить звук'); b_snd.clicked.connect(self._test_beep)
+        snd_row.addWidget(self.snd_cb, 1); snd_row.addWidget(b_snd); cs1l.addLayout(snd_row)
+        sl.addWidget(cs1)
+
+        cs2 = QFrame(); cs2.setObjectName('card'); cs2g = QGridLayout(cs2); cs2g.setContentsMargins(12, 10, 12, 10); cs2g.setSpacing(8)
+        ls2 = QLabel('СРОК КЭША И ПРЕДЕЛЫ ЧАТА'); ls2.setObjectName('secTitle'); cs2g.addWidget(ls2, 0, 0, 1, 4)
+        for col_i, (k, t) in enumerate((('claude', 'Claude'), ('codex', 'Codex'))):
             cb = QComboBox()
             for lab, val in TTLS:
                 cb.addItem(lab, val)
             cb.setCurrentIndex(max(0, cb.findData(str(c.get('ttl', {}).get(k, 'auto'))))); cb.currentIndexChanged.connect(self.apply)
-            setattr(self, 'ttl_' + k, cb); f.addRow('Срок кэша: ' + t, cb)
-        for k, t in (('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Antigravity'), ('grok', 'Grok')):
-            cb = QCheckBox('Показывать ' + t); cb.setChecked(c['show'].get(k, True)); cb.toggled.connect(self.apply); setattr(self, 'sh_' + k, cb); f.addRow('', cb)
+            setattr(self, 'ttl_' + k, cb)
+            cs2g.addWidget(QLabel('Кэш ' + t + ':'), 1, col_i * 2)
+            cs2g.addWidget(cb, 1, col_i * 2 + 1)
+        for idx, (k, t) in enumerate((('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Antigravity'), ('grok', 'Grok'))):
+            sb = QSpinBox(); sb.setRange(50, 2000); sb.setSingleStep(50); sb.setSuffix(' тыс.')
+            sb.setValue(int(c.get('chat_limit', {}).get(k, DEFAULTS['chat_limit'][k]))); sb.valueChanged.connect(self.apply)
+            setattr(self, 'lim_' + k, sb)
+            row = 2 + idx // 2; col_i = (idx % 2) * 2
+            cs2g.addWidget(QLabel('Чат ' + t + ':'), row, col_i)
+            cs2g.addWidget(sb, row, col_i + 1)
+        sl.addWidget(cs2)
+        self.tabs.addTab(t_sig, 'Кэш и сигналы')
+
+        # --- Вкладка 3: Программы и поведение ---
+        t_app = QWidget(); al = QVBoxLayout(t_app); al.setContentsMargins(12, 12, 12, 12); al.setSpacing(10)
+        ca1 = QFrame(); ca1.setObjectName('card'); ca1g = QGridLayout(ca1); ca1g.setContentsMargins(12, 10, 12, 10); ca1g.setSpacing(8)
+        la1 = QLabel('КАКИЕ ИИ ПОКАЗЫВАТЬ'); la1.setObjectName('secTitle'); ca1g.addWidget(la1, 0, 0, 1, 2)
+        for idx, (k, t) in enumerate((('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Antigravity'), ('grok', 'Grok'))):
+            cb = QCheckBox('Показывать ' + t); cb.setChecked(c['show'].get(k, True)); cb.toggled.connect(self.apply)
+            setattr(self, 'sh_' + k, cb); ca1g.addWidget(cb, 1 + idx // 2, idx % 2)
+        al.addWidget(ca1)
+
+        ca2 = QFrame(); ca2.setObjectName('card'); ca2l = QVBoxLayout(ca2); ca2l.setContentsMargins(12, 10, 12, 10); ca2l.setSpacing(6)
+        la2 = QLabel('ОКНО И ЗАПУСК'); la2.setObjectName('secTitle'); ca2l.addWidget(la2)
+        self.always_vis = QCheckBox('Всегда держать виджет на экране (не прятать в трей при сворачивании ИИ)')
+        self.always_vis.setChecked(not c.get('hide_min', False)); self.always_vis.toggled.connect(self.apply); ca2l.addWidget(self.always_vis)
+        self.pin_cb = QCheckBox('Держать окно подробностей открытым'); self.pin_cb.setChecked(c.get('details_pin', True)); self.pin_cb.toggled.connect(self.apply); ca2l.addWidget(self.pin_cb)
+        self.lock_cb = QCheckBox('Закрепить положение виджета на экране'); self.lock_cb.setChecked(c.get('locked', False)); self.lock_cb.toggled.connect(self.apply); ca2l.addWidget(self.lock_cb)
+        self.auto_cb = QCheckBox('Запускать вместе с Windows'); self.auto_cb.setChecked(dock.autostart_on()); self.auto_cb.toggled.connect(lambda on: dock.set_autostart(bool(on))); ca2l.addWidget(self.auto_cb)
+        self.upd_cb = QCheckBox('Автоматически проверять и устанавливать обновления'); self.upd_cb.setChecked(not c.get('no_auto_update', False)); self.upd_cb.toggled.connect(self.apply); ca2l.addWidget(self.upd_cb)
+        al.addWidget(ca2)
+        al.addStretch(1)
+        self.tabs.addTab(t_app, 'Поведение и ИИ')
+
         self.font.currentIndexChanged.connect(self.apply); self.bg.currentIndexChanged.connect(self.apply)
         for w in (self.bold, self.ital, self.upper):
             w.toggled.connect(self.apply)
-        hb = QHBoxLayout(); r = QPushButton('Как было'); r.clicked.connect(self.reset); ok = QPushButton('Готово'); ok.clicked.connect(self.accept)
-        hb.addWidget(r); hb.addWidget(ok); f.addRow(hb)
+
+        hb = QHBoxLayout()
+        r = QPushButton('Сбросить (Как было)'); r.clicked.connect(self.reset)
+        ok = QPushButton('Готово'); ok.setObjectName('primary'); ok.clicked.connect(self.accept)
+        hb.addWidget(r); hb.addStretch(1); hb.addWidget(ok)
+        root.addLayout(hb)
+
+    def _open_builder(self):
+        Builder(self.dock, self).exec()
+        self.preview.refresh_size(); self.preview.update()
+
+    def _test_beep(self):
+        def run():
+            try:
+                import winsound
+                winsound.Beep(1000, 170)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
 
     def apply(self, *_):
         c = self.dock.cfg
@@ -909,111 +1190,261 @@ class Settings(QDialog):
                   'bg_alpha': self.alpha.value()})
         for k in ('claude', 'codex', 'antigravity', 'grok'):
             c['show'][k] = getattr(self, 'sh_' + k).isChecked()
-        c['chat_line'] = self.chat_cb.isChecked(); c['sound'] = self.snd_cb.isChecked()
+        c['chat_line'] = self.chat_cb.isChecked()
+        c['cache_notify'] = self.cnot_cb.isChecked()
+        c['ctx_notify'] = self.xnot_cb.isChecked()
+        c['sound'] = self.snd_cb.isChecked()
+        c['hide_min'] = not self.always_vis.isChecked()
+        c['details_pin'] = self.pin_cb.isChecked()
+        c['locked'] = self.lock_cb.isChecked()
+        c['no_auto_update'] = not self.upd_cb.isChecked()
         c['chat_limit'] = {k: getattr(self, 'lim_' + k).value() for k in ('claude', 'codex', 'antigravity', 'grok')}
         c['ttl'] = {k: getattr(self, 'ttl_' + k).currentData() for k in ('claude', 'codex')}
-        save_cfg(c); self.dock.check_procs(); self.dock.relayout()
+        save_cfg(c); self.dock.check_procs(); self.dock.relayout(); self.preview.update()
 
     def reset(self):
-        keep = {k: self.dock.cfg[k] for k in ('x', 'y', 'first_run')}
+        if QMessageBox.question(self, APP, 'Сбросить все настройки виджета к стандартным?') != QMessageBox.StandardButton.Yes:
+            return
+        keep = {k: self.dock.cfg[k] for k in ('x', 'y', 'first_run') if k in self.dock.cfg}
         self.dock.cfg = json.loads(json.dumps(DEFAULTS)); self.dock.cfg.update(keep)
         save_cfg(self.dock.cfg); self.dock.relayout(); self.close()
 
 
 README = """<h3>AIWidgetDock — виджет лимитов ИИ</h3>
 <p>Маленький блок на рабочем столе. Для каждого запущенного ИИ — две строки:
-<b>верхняя</b> — 5-часовой лимит (процент и сколько осталось до сброса: 2:15 = 2 ч 15 мин),
+<b>верхняя</b> — 5-часовой лимит (процент и сколько осталось до сброса: 2ч 15м),
 <b>нижняя</b> — недельный лимит (процент, дата и час сброса).
 Цвет цифр: зелёный 0–25%, жёлтый 25–55%, оранжевый 55–90%, красный от 90%. Тонкие линии, длина которых равна проценту, включаются в конструкторе вида.</p>
-<p>Строка ИИ появляется, когда его программа запущена, и пропадает, когда она закрыта.</p>
 <h4>Установка (с 1.3.4)</h4><ol><li>Запустите <b>AIWidgetDock.exe</b> откуда угодно. Он сам перенесёт себя в постоянную папку
 %LOCALAPPDATA%\\Programs\\AIWidgetDock_Widget, создаст ярлык <b>AIWidgetDock</b> на рабочем столе и в меню «Пуск» и включит запуск вместе с Windows.</li>
 <li>Если виджет не видно — нажмите ярлык AIWidgetDock ещё раз или кликните значок в трее (у часов): виджет покажется сразу.</li>
 <li>Обновления приходят сами (проверка при запуске и раз в 2 часа). После обновления у часов появится сообщение «что нового».</li></ol>
-<h4>Строка «чат» (новое в 1.1)</h4>
-<p>Справа от лимитов, за вертикальной перегородкой, показан <b>текущий чат</b>: сверху токены («187k/400k»), снизу обратный отсчёт кэша («кэш 54м»). Старый вид, где чат идёт третьей строкой, включается в конструкторе: набор «Стандарт: чат третьей строкой».
-<b>Кэш</b> — сколько ещё минут ИИ читает ваш чат из дешёвой памяти. Каждый ход обновляет отсчёт. Когда остаётся меньше четверти срока, цифра становится красной и мигает,
-за последние минуты появляется «ХОД!»: до 10 раз с интервалом 5 секунд звучит сигнал. Клик по виджету останавливает сигнал. Сделайте любой ход в чате (хоть «подожди, думаю»). Если кэш остыл, следующий ход дороже.
-<b>Токены</b> — заполнение окна чата: зелёный до 150k, жёлтый до 300k, оранжевый до 350k, красный выше (для предела 400k; доли те же при другом пределе).
-В красной зоне цифра мигает: пора переходить в новый чат. Пределы и срок кэша задаются в настройках.
-Claude Code и Codex считаются автоматически из журналов. Для чатов Claude Desktop журнала на ПК нет: виджет берёт последний чат с claude.ai через свой браузер. Время хода (и кэш-таймер) точное, токены — оценка по длине текста, помечена знаком «~». У остальных токены обновляются кнопкой «Обновить», а кэш-таймера нет.</p>
+<h4>Строка «чат» и кэш (особенно для Claude)</h4>
+<p>Справа от лимитов, за вертикальной перегородкой, показан <b>текущий чат</b>: сверху токены («187k/400k»), снизу обратный отсчёт кэша («кэш 54м»). Старый вид, где чат идёт третьей строкой, включается в конструкторе.
+<b>Кэш</b> — сколько минут ИИ читает ваш чат из дешёвой памяти (5 мин или 1 час). Каждый ход обновляет отсчёт. Когда остаётся мало времени, цифра краснеет и мигает,
+а за последние минуты появляется «ХОД!»: всплывает уведомление и (если включён звук) звучит сигнал. Достаточно отправить точку «.» или любой короткий запрос, чтобы Claude не потерял кэш и не перечитывал всю историю заново. Все сигналы и уведомления легко включаются и выключаются в Настройках («Кэш, чат и сигналы»).
+<b>Токены</b> — заполнение окна чата: зелёный до 150k, жёлтый до 300k, оранжевый до 350k, красный выше. В красной зоне цифра мигает: пора переходить в новый чат.</p>
+<h4>Конструктор вида с предпросмотром (новое в 1.3.9)</h4>
+<p>Правый клик → «Конструктор вида…». Сверху сразу показана живая миниатюра виджета: любые галочки, форма, тема или линии мгновенно видны прямо в окне.
+По умолчанию виджет всегда держится на экране и поверх окон (не пропадает в трей при сворачивании программ ИИ; при желании режим скрытия включается в Настройках или меню).</p>
 <h4>Подключение аккаунтов</h4><ul>
-<li><b>Claude</b> — откройте Claude Desktop и войдите в аккаунт (или войдите на claude.ai в Chrome / Firefox). Виджет найдёт вход сам.</li>
-<li><b>Codex</b> — войдите в приложение Codex и сделайте хотя бы один запрос: Codex сам записывает лимиты, виджет их читает.</li>
+<li><b>Claude</b> — откройте Claude Desktop и войдите в аккаунт (или войдите на claude.ai в Chrome / Firefox).</li>
+<li><b>Codex</b> — войдите в приложение Codex и сделайте хотя бы один запрос.</li>
 <li><b>Antigravity</b> — откройте Antigravity и войдите в аккаунт Google.</li>
-<li><b>Grok</b> — точных лимитов у Grok нет, показывается примерный расход со знаком «~».</li></ul>
-<h4>Конструктор вида (новое в 1.3)</h4>
-<p>Правый клик → «Конструктор вида…». Вид собирается под себя:
-<b>готовые наборы</b> (17 вариантов: от полного с кэшем и линиями до одних процентов или значков с линиями),
-<b>форма</b> (столбик, полоса в один ряд, квадрат по два в ряд),
-<b>тема</b> (чёрная, зелёная, серая, синяя, светлая),
-и отдельные <b>переключатели</b>: значок, цветная точка, строки 5 часов / недели / чата, проценты, время, дата, кэш, токены, тонкие линии (справа, под цифрами или вместо цифр), короткое время (4ч).
-Любое ручное изменение превращает набор в «Свой». «Как было» возвращает «Стандарт» (без линий). Клик по блоку ИИ в любой форме открывает полную версию с подробностями.</p>
-<h4>Откат версии</h4>
-<p>Правый клик → «Откатиться на другую версию…»: выберите любую выпущенную версию, виджет скачает её и перезапустится. Настройки сохраняются. После отката автообновление выключается, чтобы виджет не вернулся на новую версию сам; включить обратно: галочка «Автообновление» в меню.</p>
-<h4>Работа в фоне</h4><p>Виджет живёт в трее и сам запускается вместе с Windows. Блок на столе виден, пока открыто окно хотя бы одного ИИ (Claude, Codex, Antigravity, Grok).
-Свернули или закрыли в трей все окна ИИ — виджет уходит в трей (значок у часов) и сразу появляется, когда окно ИИ снова открыто. Строки ИИ, работающих в фоне, остаются в блоке.
-Галочка «Прятать в трей, когда окна ИИ свёрнуты» в меню: если её снять, виджет виден и при свёрнутых окнах.
-«Свернуть в трей» прячет его до следующего открытия окна ИИ, Alt+F4 тоже только прячет в трей. «Закрыть полностью» выключает совсем (запуск: ярлык AIWidgetDock).
-Если виджет уехал за край экрана (сменился монитор), он сам возвращается на основной экран. «Обновить данные» перезапускает чтение, если цифры не подтянулись. Служебные окна браузера для чтения лимитов Claude скрыты и не мешают.</p>
-<h4>Управление</h4><ul><li>Перетащить — левой кнопкой за блок. Клик по строке — подробности: сессия, неделя, окно контекста (где программа его отдаёт).</li>
-<li>Клик (или двойной клик) по блоку ИИ открывает подробности; ещё один клик по тому же блоку или двойной клик по самому окну закрывает их. Окно держится открытым и обновляется само, только когда меняются цифры.</li>
-<li>Правый клик — меню: Настройки (шрифт, жирность, курсив, размер, масштаб, фон: чёрный / полупрозрачный / без фона), Обновить, «Конструктор вида…», «Подробности: держать открытыми», «Линии-индикаторы», «Выбрать аккаунт Claude» (авто или конкретный), «Аккаунты: подключить / переключить» (вход в ещё один аккаунт Claude через браузер), «Закрепить положение», Проверить обновление, «Откатиться на другую версию…», «Автообновление», Инструкция, «Свернуть», «Закрыть полностью».</li></ul>
-<p>Настройки и статистика: %APPDATA%\\AIWidgetDock (stats.csv — журнал цифр для проверки расчётов).</p>"""
+<li><b>Grok</b> — примерный расход со знаком «~».</li></ul>
+<p>Настройки и статистика: %APPDATA%\\AIWidgetDock.</p>"""
 
 
 # ---------- конструктор вида ----------
 class Builder(QDialog):
-    def __init__(self, dock):
-        super().__init__(dock)
+    def __init__(self, dock, parent=None):
+        super().__init__(parent or dock)
         self.dock = dock; self._lock = False
         self.setWindowTitle('AIWidgetDock — конструктор вида')
-        f = QFormLayout(self)
+        self.setMinimumWidth(740)
+        self.setStyleSheet(dialog_qss())
+
+        root = QVBoxLayout(self); root.setContentsMargins(16, 14, 16, 14); root.setSpacing(10)
+
+        # Шапка
+        hdr = QHBoxLayout()
+        ht = QVBoxLayout(); ht.setSpacing(2)
+        t1 = QLabel('Конструктор вида'); t1.setObjectName('title')
+        t2 = QLabel('Меняйте галочки и тему — миниатюра сразу показывает, как будет выглядеть виджет'); t2.setObjectName('subtitle')
+        ht.addWidget(t1); ht.addWidget(t2)
+        hdr.addLayout(ht, 1)
+        if parent is None:
+            b_set = QPushButton('Шрифт, фон и сигналы…'); b_set.clicked.connect(self._open_settings)
+            hdr.addWidget(b_set)
+        root.addLayout(hdr)
+
+        # Карточка живого предпросмотра
+        p_card = QFrame(); p_card.setObjectName('card'); pl = QVBoxLayout(p_card); pl.setContentsMargins(12, 10, 12, 10); pl.setSpacing(6)
+        ph = QHBoxLayout()
+        p_title = QLabel('ПРЕДПРОСМОТР В РЕАЛЬНОМ ВРЕМЕНИ'); p_title.setObjectName('secTitle')
+        self.sz_badge = QLabel(''); self.sz_badge.setObjectName('badge')
+        self._btn_demo = QPushButton('Демо-данные'); self._btn_demo.setObjectName('seg'); self._btn_demo.setCheckable(True); self._btn_demo.setChecked(True)
+        self._btn_live = QPushButton('Живые ИИ'); self._btn_live.setObjectName('seg'); self._btn_live.setCheckable(True)
+        mg = QButtonGroup(self); mg.setExclusive(True); mg.addButton(self._btn_demo); mg.addButton(self._btn_live)
+        self._btn_demo.clicked.connect(lambda: self.preview.set_mode('demo'))
+        self._btn_live.clicked.connect(lambda: self.preview.set_mode('live'))
+        ph.addWidget(p_title); ph.addStretch(1); ph.addWidget(self.sz_badge); ph.addWidget(self._btn_demo); ph.addWidget(self._btn_live)
+        pl.addLayout(ph)
+        self.preview = PreviewCanvas(dock, 'demo', self.sz_badge); self.preview.setFixedHeight(124)
+        pl.addWidget(self.preview)
+        root.addWidget(p_card)
+
+        # Карточка: Быстрый выбор (набор, форма, тема)
+        q_card = QFrame(); q_card.setObjectName('card'); qg = QGridLayout(q_card); qg.setContentsMargins(12, 10, 12, 10); qg.setSpacing(8)
         self.preset = QComboBox(); self.preset.addItems([n for n, _ in PRESETS] + ['Свой']); self.preset.activated.connect(self.on_preset)
-        f.addRow('Готовый набор', self.preset)
-        self.shape = QComboBox()
-        for key, lab in (('stack', 'Столбик: ИИ друг под другом'), ('strip', 'Полоса: ИИ в один ряд'), ('grid', 'Квадрат: ИИ по два в ряд')):
-            self.shape.addItem(lab, key)
-        self.shape.activated.connect(self.on_change); f.addRow('Форма', self.shape)
-        self.theme = QComboBox()
+        qg.addWidget(QLabel('Готовый набор'), 0, 0)
+        qg.addWidget(self.preset, 0, 1)
+
+        qg.addWidget(QLabel('Форма'), 1, 0)
+        sh_box = QHBoxLayout(); sh_box.setSpacing(6)
+        self.shape_btns = {}; sg_grp = QButtonGroup(self); sg_grp.setExclusive(True)
+        for key, lab in (('stack', 'Столбик'), ('strip', 'Полоса в ряд'), ('grid', 'Квадрат 2×2')):
+            b = QPushButton(lab); b.setObjectName('seg'); b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self._pick_shape(k))
+            sg_grp.addButton(b); sh_box.addWidget(b); self.shape_btns[key] = b
+        sh_box.addStretch(1)
+        qg.addLayout(sh_box, 1, 1)
+
+        qg.addWidget(QLabel('Тема'), 2, 0)
+        th_box = QHBoxLayout(); th_box.setSpacing(6)
+        self.theme_btns = {}; tg_grp = QButtonGroup(self); tg_grp.setExclusive(True)
         for key, t in THEMES.items():
-            self.theme.addItem(t['label'], key)
-        self.theme.activated.connect(self.on_theme); f.addRow('Тема', self.theme)
+            b = QPushButton(t['label']); b.setObjectName('seg'); b.setCheckable(True)
+            pm = QPixmap(14, 14); pm.fill(Qt.GlobalColor.transparent)
+            pt = QPainter(pm); pt.setRenderHint(QPainter.RenderHint.Antialiasing)
+            pt.setPen(QPen(QColor(*t['border']), 1.2))
+            pt.setBrush(QColor(*t['bg']))
+            pt.drawRoundedRect(QRectF(1, 1, 12, 12), 4, 4); pt.end()
+            b.setIcon(QIcon(pm))
+            b.clicked.connect(lambda _=False, k=key: self._pick_theme(k))
+            tg_grp.addButton(b); th_box.addWidget(b); self.theme_btns[key] = b
+        th_box.addStretch(1)
+        qg.addLayout(th_box, 2, 1)
+        qg.setColumnStretch(1, 1)
+        root.addWidget(q_card)
+
+        # Две колонки: Элементы на экране + Компоновка и линии
+        cols = QHBoxLayout(); cols.setSpacing(10)
+
+        e_card = QFrame(); e_card.setObjectName('card'); ev = QVBoxLayout(e_card); ev.setContentsMargins(12, 10, 12, 10); ev.setSpacing(6)
+        el_t = QLabel('ЧТО ПОКАЗЫВАТЬ НА ВИДЖЕТЕ'); el_t.setObjectName('secTitle'); ev.addWidget(el_t)
+        eg = QGridLayout(); eg.setHorizontalSpacing(14); eg.setVerticalSpacing(4)
         self.cb = {}
-        for key, lab in ELEMENTS:
-            c = QCheckBox(lab); c.toggled.connect(self.on_change); self.cb[key] = c; f.addRow('', c)
-        self.chatpos = QComboBox()
-        for key, lab in (('side', 'Чат справа отдельным блоком: токены и кэш'), ('row', 'Чат третьей строкой')):
-            self.chatpos.addItem(lab, key)
-        self.chatpos.activated.connect(self.on_change); f.addRow('Положение чата', self.chatpos)
-        self.bpos = QComboBox()
-        for key, lab in (('right', 'Линия справа от цифр'), ('below', 'Линия под цифрами'), ('only', 'Только линии, без цифр')):
-            self.bpos.addItem(lab, key)
-        self.bpos.activated.connect(self.on_change); f.addRow('Положение линий', self.bpos)
-        self.bw = QSlider(Qt.Orientation.Horizontal); self.bw.setRange(20, 120); self.bw.valueChanged.connect(self.on_change); f.addRow('Длина линии', self.bw)
-        hb = QHBoxLayout(); r = QPushButton('Как было (Стандарт)'); r.clicked.connect(self.reset); ok = QPushButton('Готово'); ok.clicked.connect(self.accept)
-        hb.addWidget(r); hb.addWidget(ok); f.addRow(hb)
+        left_els = [
+            ('icon', 'Значок ИИ'),
+            ('dot', 'Цветная точка у цифр'),
+            ('session', 'Строка 5 часов'),
+            ('time', 'Время до сброса 5 ч'),
+            ('week', 'Строка недели'),
+            ('date', 'Дата сброса недели'),
+            ('pct', 'Проценты'),
+            ('time_short', 'Короткое время (4ч)'),
+        ]
+        right_els = [
+            ('chat', 'Блок текущего чата'),
+            ('tokens', 'Токены чата'),
+            ('cache', 'Таймер кэша'),
+        ]
+        for row_i, (key, lab) in enumerate(left_els):
+            c = QCheckBox(lab); c.toggled.connect(self.on_change); self.cb[key] = c
+            eg.addWidget(c, row_i // 2, row_i % 2)
+        sep_line = QFrame(); sep_line.setFrameShape(QFrame.Shape.HLine); sep_line.setStyleSheet('color:#2A3140;background:#2A3140;max-height:1px;')
+        ev.addLayout(eg)
+        ev.addWidget(sep_line)
+        cg_row = QHBoxLayout(); cg_row.setSpacing(12)
+        for key, lab in right_els:
+            c = QCheckBox(lab); c.toggled.connect(self.on_change); self.cb[key] = c; cg_row.addWidget(c)
+        cg_row.addStretch(1)
+        ev.addLayout(cg_row)
+        ev.addStretch(1)
+        cols.addWidget(e_card, 3)
+
+        l_card = QFrame(); l_card.setObjectName('card'); lv = QVBoxLayout(l_card); lv.setContentsMargins(12, 10, 12, 10); lv.setSpacing(8)
+        lt = QLabel('КОМПОНОВКА И ЛИНИИ'); lt.setObjectName('secTitle'); lv.addWidget(lt)
+
+        lv.addWidget(QLabel('Где показывать блок чата:'))
+        cp_box = QHBoxLayout(); cp_box.setSpacing(6)
+        self.chatpos_btns = {}; cpg = QButtonGroup(self); cpg.setExclusive(True)
+        for key, lab in (('side', 'Справа блоком'), ('row', '3-й строкой снизу')):
+            b = QPushButton(lab); b.setObjectName('seg'); b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self._pick_chatpos(k))
+            cpg.addButton(b); cp_box.addWidget(b); self.chatpos_btns[key] = b
+        lv.addLayout(cp_box)
+
+        c_bars = QCheckBox('Тонкие линии-индикаторы'); c_bars.toggled.connect(self.on_change); self.cb['bars'] = c_bars
+        lv.addWidget(c_bars)
+
+        bp_box = QHBoxLayout(); bp_box.setSpacing(6)
+        self.bpos_btns = {}; bpg = QButtonGroup(self); bpg.setExclusive(True)
+        for key, lab in (('right', 'Справа'), ('below', 'Под цифрами'), ('only', 'Без цифр')):
+            b = QPushButton(lab); b.setObjectName('seg'); b.setCheckable(True)
+            b.clicked.connect(lambda _=False, k=key: self._pick_bpos(k))
+            bpg.addButton(b); bp_box.addWidget(b); self.bpos_btns[key] = b
+        lv.addLayout(bp_box)
+
+        bw_row = QHBoxLayout(); bw_row.setSpacing(8)
+        self.bw_lbl = QLabel('Длина:'); bw_row.addWidget(self.bw_lbl)
+        self.bw = QSlider(Qt.Orientation.Horizontal); self.bw.setRange(20, 120); self.bw.valueChanged.connect(self.on_change)
+        self.bw_val = QLabel('36 px'); self.bw_val.setMinimumWidth(42); self.bw_val.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        bw_row.addWidget(self.bw, 1); bw_row.addWidget(self.bw_val)
+        lv.addLayout(bw_row)
+        lv.addStretch(1)
+        cols.addWidget(l_card, 2)
+
+        root.addLayout(cols)
+
+        # Кнопки снизу
+        hb = QHBoxLayout()
+        r = QPushButton('Как было (Стандарт)'); r.clicked.connect(self.reset)
+        ok = QPushButton('Готово'); ok.setObjectName('primary'); ok.clicked.connect(self.accept)
+        hb.addWidget(r); hb.addStretch(1); hb.addWidget(ok)
+        root.addLayout(hb)
         self.sync()
+        self._pt = QTimer(self); self._pt.timeout.connect(self.preview.update); self._pt.start(1000)
+
+    def _open_settings(self):
+        Settings(self.dock, self).exec()
+        self.sync()
+
+    def _pick_shape(self, key):
+        if self._lock:
+            return
+        self.dock.set_ui(shape=key); self.sync()
+
+    def _pick_theme(self, key):
+        if self._lock:
+            return
+        self.dock.set_ui(theme=key, preset=self.dock.ui('preset')); self.sync()
+
+    def _pick_chatpos(self, key):
+        if self._lock:
+            return
+        self.dock.set_ui(chat_pos=key); self.sync()
+
+    def _pick_bpos(self, key):
+        if self._lock:
+            return
+        self.dock.set_ui(bar_pos=key, bars=True); self.sync()
 
     def sync(self):
         self._lock = True
         d = self.dock
         names = [n for n, _ in PRESETS]
         self.preset.setCurrentText(d.ui('preset') if d.ui('preset') in names else 'Свой')
-        self.shape.setCurrentIndex(max(0, self.shape.findData(d.ui('shape'))))
-        self.theme.setCurrentIndex(max(0, self.theme.findData(d.ui('theme'))))
-        self.bpos.setCurrentIndex(max(0, self.bpos.findData(d.ui('bar_pos'))))
-        self.chatpos.setCurrentIndex(max(0, self.chatpos.findData(d.ui('chat_pos'))))
-        self.bw.setValue(int(d.ui('bar_w')))
+        sh = d.ui('shape')
+        for k, b in self.shape_btns.items():
+            b.setChecked(k == sh)
+        th = d.ui('theme')
+        for k, b in self.theme_btns.items():
+            b.setChecked(k == th)
+        cp = d.ui('chat_pos')
+        for k, b in self.chatpos_btns.items():
+            b.setChecked(k == cp)
+        bp = d.ui('bar_pos')
+        bars_on = bool(d.ui('bars'))
+        for k, b in self.bpos_btns.items():
+            b.setChecked(k == bp); b.setEnabled(bars_on)
+        bw = int(d.ui('bar_w'))
+        self.bw.setValue(bw); self.bw.setEnabled(bars_on); self.bw_val.setText('%d px' % bw)
         for key, c in self.cb.items():
             c.setChecked(bool(d.ui(key)))
+        chat_on = bool(d.ui('chat'))
+        self.cb['tokens'].setEnabled(chat_on); self.cb['cache'].setEnabled(chat_on)
+        for b in self.chatpos_btns.values():
+            b.setEnabled(chat_on)
         self._lock = False
+        self.preview.refresh_size(); self.preview.update()
 
     def on_change(self, *_):
         if self._lock:
             return
         v = {k: c.isChecked() for k, c in self.cb.items()}
-        v['shape'] = self.shape.currentData(); v['bar_pos'] = self.bpos.currentData(); v['bar_w'] = self.bw.value(); v['chat_pos'] = self.chatpos.currentData()
+        v['bar_w'] = self.bw.value()
         self.dock.set_ui(**v); self.sync()
 
     def on_preset(self, i):
@@ -1021,14 +1452,87 @@ class Builder(QDialog):
         if n != 'Свой':
             self.dock.apply_preset(n); self.sync()
 
-    def on_theme(self, i):
-        self.dock.set_ui(theme=self.theme.currentData(), preset=self.dock.ui('preset'))
-
     def reset(self):
         self.dock.apply_preset('Стандарт'); self.sync()
 
 
 # ---------- главный блок ----------
+class LoginHelp(QWidget):
+    """Подсказка рядом с окном входа: что делать, в какой аккаунт войти, что происходит сейчас."""
+    def __init__(self, dock, st):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
+        self.dock, self.st, self.t0, self.done = dock, dict(st), time.time(), False
+        self.setWindowTitle('Вход в Claude для виджета')
+        self.setStyleSheet('QWidget{background:#1f2228;color:#eee;font-size:14px} QPushButton{background:#d97757;color:#fff;border:0;border-radius:6px;padding:9px 14px;font-weight:bold}'
+                           ' QPushButton#sec{background:#3a3f48}')
+        v = QVBoxLayout(self); v.setContentsMargins(18, 16, 18, 16); v.setSpacing(12)
+        self.head = QLabel(); self.head.setWordWrap(True); self.head.setTextFormat(Qt.TextFormat.RichText); v.addWidget(self.head)
+        self.stat = QLabel(); self.stat.setWordWrap(True); v.addWidget(self.stat)
+        h = QHBoxLayout()
+        self.b1 = QPushButton('Открыть окно ещё раз'); self.b1.clicked.connect(self.again); h.addWidget(self.b1)
+        b2 = QPushButton('Закрыть'); b2.setObjectName('sec'); b2.clicked.connect(self.close); h.addWidget(b2); v.addLayout(h)
+        self.setFixedWidth(430)
+        self.text()
+        self.tm = QTimer(self); self.tm.timeout.connect(lambda: safe_call(self.poll)); self.tm.start(1000)
+        g = QApplication.primaryScreen().availableGeometry()
+        self.adjustSize(); self.move(min(g.left() + 700, g.right() - 440), g.top() + 80)
+
+    def text(self):
+        em = self.st.get('email')
+        who = ('аккаунт <b style="color:#ffb38a">%s</b>.<br>Это тот же аккаунт, что открыт у вас в программе Claude.' % html.escape(em)) if em else (
+            '<b>тот же аккаунт</b>, что открыт у вас в программе Claude.<br>Какой именно: в программе Claude откройте Settings → Account, там указана почта.')
+        self.head.setText('<b style="font-size:17px">Войдите в свой аккаунт Claude</b><br><br>'
+                          'Виджет не видит ваши лимиты: в его собственном окне вход не выполнен.<br><br>'
+                          '<b>1.</b> Слева откроется окно claude.ai (через несколько секунд).<br><br>'
+                          '<b>2.</b> Войдите там в ' + who + '<br><br>'
+                          '<b>3.</b> Больше ничего делать не нужно. Окно спрячется само, и цифры появятся.')
+
+    def say(self, t, col='#ffd166'):
+        self.stat.setStyleSheet('color:%s;font-weight:bold' % col)
+        if self.stat.text() != t:
+            self.stat.setText(t); self.adjustSize()
+
+    def again(self):
+        w = self.dock.engine.workers.get('claude')
+        self.st = dict(getattr(w, 'login_state', None) or self.st)
+        self.t0 = time.time(); self.text(); self.dock.login_open(self.st)
+
+    def poll(self):
+        if self.done:
+            return
+        w = self.dock.engine.workers.get('claude'); m = self.dock.engine.mods.get('claude')
+        if not w or not m:
+            return
+        ls = getattr(w, 'login_state', None); dt = time.time() - self.t0
+        if ls is None and dt > 5:
+            self.done = True
+            m.login_flag_clear(); hide_port_windows(self.st['port'])
+            self.say('Готово! Вход выполнен, лимиты приходят.', '#5fd38d'); self.b1.hide()
+            self.dock.engine.refresh(); QTimer.singleShot(6000, lambda: safe_call(self.close)); return
+        wrong = (ls or {}).get('others', {}).get(self.st['port'])
+        if wrong is not None and dt > 5:
+            need = self.st.get('email') or 'тот, что открыт в программе Claude'
+            self.say('Вы вошли в другой аккаунт: %s. Нужен %s. Нажмите «Открыть окно ещё раз» и войдите в него.' % (wrong or 'без названия', need), '#ff7b72')
+            return
+        if dt < 20:
+            self.say('Открываю окно входа…')
+        elif not self.dock._login_alive:
+            m.login_flag_clear()
+            self.say('Окно входа закрыто, вход не выполнен. Нажмите «Открыть окно ещё раз».', '#ff7b72')
+        else:
+            self.say('Жду, пока вы войдёте…')
+            if int(dt) % 60 == 0:
+                m.login_flag_set(self.st['profile'])   # окно не прячем, пока человек входит
+
+    def closeEvent(self, e):
+        self.tm.stop()
+        m = self.dock.engine.mods.get('claude')
+        if m and not self.done:
+            m.login_flag_clear(); hide_port_windows(self.st['port'])
+        self.dock._login_help = None
+        super().closeEvent(e)
+
+
 class Dock(QWidget):
     ORDER = ['claude', 'codex', 'antigravity', 'grok']
 
@@ -1039,7 +1543,8 @@ class Dock(QWidget):
         if 'bars' in self.cfg:   # старая настройка 1.2.3 переезжает в конструктор
             u = dict(self.cfg.get('ui', {})); u.setdefault('bars', bool(self.cfg.pop('bars'))); self.cfg['ui'] = u
         self.bus = Bus(); self.bus.changed.connect(self.relayout); self.bus.procs.connect(self.apply_procs); self.bus.show_req.connect(self.show_now); self.bus.upd.connect(self.finish_auto_update)
-        icons = {k: os.path.join(RES, 'assets', 'icon_%s.png' % k) for k in self.ORDER}
+        aset_dir = os.path.join(RES, 'assets') if os.path.isdir(os.path.join(RES, 'assets')) else os.path.join(os.path.dirname(RES), 'assets')
+        icons = {k: os.path.join(aset_dir, 'icon_%s.png' % k) for k in self.ORDER}
         self.st = {k: AIState(k, t, QPixmap(icons[k]) if os.path.exists(icons[k]) else QPixmap())
                    for k, t in (('claude', 'Claude'), ('codex', 'Codex'), ('antigravity', 'Antigravity'), ('grok', 'Grok'))}
         self.engine = Engine(self.st, self.bus)
@@ -1055,6 +1560,7 @@ class Dock(QWidget):
         self.tray = QSystemTrayIcon(QIcon(icons['claude']), self); self.tray.setToolTip('AIWidgetDock %s' % VERSION)
         self._tm = QMenu(); self._tm_src = None; self._tm.aboutToShow.connect(self._fill_tray)   # меню трея собирается заново при каждом открытии (свежие аккаунты)
         self.tray.setContextMenu(self._tm); self.tray.show(); self.tray.activated.connect(self.on_tray)
+        self.tray.messageClicked.connect(lambda: safe_call(self.login_click))   # клик по уведомлению «не получает лимиты»
         self.check_procs(); self.engine.read_all(); self.relayout()
         if self.cfg['x'] >= 0:
             self.move(self.cfg['x'], self.cfg['y'])
@@ -1091,20 +1597,44 @@ class Dock(QWidget):
             self.show()
         self.raise_()
 
+    def should_show(self):
+        act = [self.st[x] for x in self.ORDER if self.st[x].running]
+        return ((bool(act) and self._active_ai()) or self._force_show or not self.cfg.get('hide_min', False)) and not self._user_hidden
+
     def ensure_on_screen(self):
-        """Если виджет оказался за пределами экранов (сменился монитор, разрешение, док-станция) — вернуть на основной экран."""
+        """Если виджет оказался за пределами экранов или заехал за край — вернуть в рабочую область экрана."""
         try:
             fr = self.frameGeometry()
+            best_g = None; best_area = 0
             for s in QApplication.screens():
                 g = s.availableGeometry()
-                if g.intersects(fr) and g.intersected(fr).width() >= min(40, fr.width()) and g.intersected(fr).height() >= min(20, fr.height()):
-                    return
-            g = QApplication.primaryScreen().availableGeometry()
-            self.move(g.right() - self.width() - 20, g.top() + 80)
-            self.cfg['x'], self.cfg['y'] = self.x(), self.y(); save_cfg(self.cfg)
-            log('moved back on screen: %d,%d' % (self.x(), self.y()))
+                if g.intersects(fr):
+                    inter = g.intersected(fr)
+                    area = inter.width() * inter.height()
+                    if area > best_area:
+                        best_area = area; best_g = g
+            if best_g is None or best_area < min(40, fr.width()) * min(20, fr.height()):
+                g = QApplication.primaryScreen().availableGeometry()
+                nx = max(g.left(), g.right() - self.width() - 20)
+                ny = g.top() + 80
+            else:
+                g = best_g
+                nx = min(max(self.x(), g.left()), max(g.left(), g.right() - self.width() + 1))
+                ny = min(max(self.y(), g.top()), max(g.top(), g.bottom() - self.height() + 1))
+            if nx != self.x() or ny != self.y():
+                self.move(nx, ny)
+                self.cfg['x'], self.cfg['y'] = self.x(), self.y(); save_cfg(self.cfg)
+                log('moved back on screen: %d,%d' % (self.x(), self.y()))
         except Exception as ex:
             log('on screen: %r' % ex)
+
+    def _keep_topmost(self):
+        """Фиксирует HWND_TOPMOST без активации — виджет не прячется после Win+D или потери фокуса."""
+        try:
+            import ctypes
+            ctypes.windll.user32.SetWindowPos(int(self.winId()), -1, 0, 0, 0, 0, 0x0013)
+        except Exception:
+            pass
 
     def guard(self):
         """Страж раз в 15 с: виджет на экране и поверх окон; если проверка процессов зависла — сбросить её."""
@@ -1117,9 +1647,15 @@ class Dock(QWidget):
                 log('guard: process check stuck, reset'); self._proc_busy = False
             if self._read_busy and time.time() - getattr(self, '_read_start', 0) > 120:
                 log('guard: data read stuck, reset'); self._read_busy = False
-            if self.isVisible():
+            if self._ready and self.should_show():
+                if self.isMinimized():
+                    self.showNormal()
+                if not self.isVisible():
+                    self.show()
                 self.ensure_on_screen()
-                if not self._drag:
+                has_dialog = any(isinstance(w, (QDialog, QMenu)) and w.isVisible() for w in QApplication.topLevelWidgets())
+                if not self._drag and not has_dialog:
+                    self._keep_topmost()
                     self.raise_()
         except Exception as ex:
             log('guard: %r' % ex)
@@ -1215,7 +1751,7 @@ class Dock(QWidget):
 
     def _active_ai(self):
         """Есть ли сейчас открытое (не свёрнутое) окно ИИ. Codex в терминале окон не имеет — считаем по свежему журналу."""
-        hide_min = self.cfg.get('hide_min', True)
+        hide_min = self.cfg.get('hide_min', False)
         for k, a in self.st.items():
             if not a.running:
                 continue
@@ -1272,7 +1808,10 @@ class Dock(QWidget):
             segs.append(('кэш остыл', QColor('#8a8f98'), False))
         elif cache and st:
             left = ci['left']
-            t = ('%dм' % -(-int(left) // 60)) if left >= 600 else '%d:%02d' % (int(left) // 60, int(left) % 60)
+            if self.ui('time_short'):
+                t = '%dм' % max(1, -(-int(left) // 60)) if left >= 60 else '%dс' % max(1, int(left))
+            else:
+                t = ('%dм' % -(-int(left) // 60)) if left >= 600 else '%d:%02d' % (int(left) // 60, int(left) % 60)
             if st == 'beep':
                 segs.append(('ХОД! ' + t, QColor('#e8203c'), True))
             elif st == 'warn':
@@ -1301,12 +1840,73 @@ class Dock(QWidget):
         u = dict(UI_DEFAULT); u.update(dict(PRESETS).get(name, {})); u['theme'] = self.ui('theme'); u['preset'] = name
         self.cfg['ui'] = u; save_cfg(self.cfg); self.relayout(); self.update()
 
+    # ---------- нет данных Claude: вход в один клик ----------
+    def login_state(self):
+        return getattr(self.engine.workers.get('claude'), 'login_state', None)
+
+    def login_open(self, st):
+        """Открыть видимое окно входа (в фоне: закрытие скрытого браузера занимает несколько секунд)."""
+        m = self.engine.mods.get('claude')
+
+        def run():
+            try:
+                m.open_login_window(st['port'], st['profile'])
+            except Exception as ex:
+                log('login open: %r' % ex)
+        self._login_alive = True
+        threading.Thread(target=run, daemon=True).start()
+
+    def login_click(self):
+        """Клик по «Нет данных»: сам решает, перезапустить браузер или открыть вход."""
+        st = self.login_state()
+        if not st:
+            return
+        log('login click: %s port %s' % (st['kind'], st['port']))
+        if st['kind'] == 'repair':
+            if time.time() - getattr(self, '_repair_ts', 0) < 60:
+                return
+            self._repair_ts = time.time(); self.update()
+            self.notify('Claude', 'Перезапускаю связь с claude.ai. Цифры появятся примерно через полминуты.')
+            threading.Thread(target=lambda: safe_call(self.engine.workers['claude'].repair), daemon=True).start()
+            return
+        h = getattr(self, '_login_help', None)
+        if h is not None:
+            h.show(); h.raise_(); h.activateWindow(); return
+        self.login_open(st)
+        self._login_help = LoginHelp(self, st); self._login_help.show(); self._login_help.raise_()
+
+    def login_watch(self):
+        """Раз в секунду: заметить пропажу данных, один раз предупредить, следить за окном входа."""
+        st = self.login_state(); sig = st and (st['kind'], st['port'])
+        if sig != getattr(self, '_login_sig', None):
+            self._login_sig = sig; self.relayout()
+            if st and self.st['claude'].running and time.time() - getattr(self, '_login_note', 0) > 3600:
+                self._login_note = time.time()
+                self.notify('Claude: виджет не получает лимиты', 'Нажмите на виджет: он сам откроет окно входа и подскажет, что делать.'
+                            if st['kind'] == 'login' else 'Нажмите на виджет, и он восстановит связь.')
+        h = getattr(self, '_login_help', None)
+        if h is not None and not getattr(self, '_la_busy', False):
+            self._la_busy = True
+
+            def run(p=h.st['profile'], m=self.engine.mods.get('claude')):
+                try:
+                    self._login_alive = m.widget_browser_running(p)
+                except Exception:
+                    pass
+                finally:
+                    self._la_busy = False
+            threading.Thread(target=run, daemon=True).start()
+
     def cell_model(self, a):
         """Колонки блока ИИ: [[строки лимитов], [строки чата]]. Строка: (цвет, [(текст, цвет, мигает)], инфо чата, процент для линии, вид)."""
         ap = '~' if a.approx else ''
         only = self.ui('bars') and self.ui('bar_pos') == 'only'   # режим «только линии»: цифр нет
         short = self.ui('time_short')
         lim = []
+        if a.key == 'claude' and self.login_state():   # данных нет: вместо цифр понятная просьба нажать
+            c = QColor('#ffb020')
+            two = 'Чиню связь…' if time.time() - getattr(self, '_repair_ts', 0) < 60 else ('Жду вход…' if getattr(self, '_login_help', None) else 'Нажмите сюда')
+            return [[(c, [('Нет данных', c, False)], None, None, 'lim'), (c, [(two, c, False)], None, None, 'lim')]]
 
         def one(pct, extra, cd=None):
             c = zone_color(pct) if pct is not None else self.GREY
@@ -1362,11 +1962,15 @@ class Dock(QWidget):
             pass
 
     def tick(self):
-        """Раз в секунду: мигание, отсчёт кэша, сигналы."""
+        """Раз в секунду: мигание, отсчёт кэша, настраиваемые сигналы."""
+        safe_call(self.login_watch)
         if not any(a.running for a in self.st.values()):
             return
         self.update()
         now = time.time()
+        snd_on = self.cfg.get('sound', True)
+        cnot_on = self.cfg.get('cache_notify', True)
+        xnot_on = self.cfg.get('ctx_notify', True)
         for a in self.st.values():
             if not a.running:
                 continue
@@ -1377,11 +1981,15 @@ class Dock(QWidget):
                 al = self._alarm.setdefault(a.key, {'n': 0, 'ack': False, 'last': 0.0})
                 if a.al_ts != ci['ts']:
                     a.al_ts = ci['ts']; al.update(n=0, ack=False, last=0.0)   # новая серия сигналов для нового кэша
-                    self.notify(a.title, 'Кэш скоро остынет — сделайте любой ход в чате.')
-                if not al['ack'] and al['n'] < 10 and now - al['last'] >= 5:   # до 10 серий писка каждые 5 с, пока не кликнут по виджету
+                    if cnot_on:
+                        self.notify(a.title, 'Кэш скоро остынет — отправьте «.» или любой запрос, чтобы %s не перечитывал чат заново.' % a.title)
+                if snd_on and cnot_on and not al['ack'] and al['n'] < 10 and now - al['last'] >= 5:   # до 10 серий писка каждые 5 с, пока не кликнут по виджету
                     al['last'] = now; al['n'] += 1; self.beep()
             if ci['zone'] == 3 and a.al_zone != 3:
-                self.notify(a.title, 'Чат заполнен: %s из %s. Переходите в новый чат.' % (fmt_k(ci['used']), fmt_k(ci['limit']))); self.beep(1)
+                if xnot_on:
+                    self.notify(a.title, 'Чат заполнен: %s из %s. Пора переходить в новый чат.' % (fmt_k(ci['used']), fmt_k(ci['limit'])))
+                if snd_on and xnot_on:
+                    self.beep(1)
             a.al_zone = ci['zone']
 
     def metrics(self):
@@ -1389,12 +1997,18 @@ class Dock(QWidget):
         ic = int(self.cfg['icon'] * k) if self.ui('icon') else 0
         return f, k, fm, fm.height() + int(2 * k), ic, int(4 * k), int(6 * k), max(4, int(6 * k))
 
-    def relayout(self):
+    def compute_layout(self, act):
+        """Рассчитать геометрию виджета (или предпросмотра) для списка активных AIState."""
         f, k, fm, lh, ic, pad, gap, dot = self.metrics()
         bars = self.ui('bars'); bpos = self.ui('bar_pos'); bw = max(10, int(self.ui('bar_w') * k)); dot_on = self.ui('dot')
+        short = self.ui('time_short')
         dgap = int(12 * k)   # промежуток с вертикальной перегородкой между блоком лимитов и блоком чата
-        act = [self.st[x] for x in self.ORDER if self.st[x].running]
         norm = lambda t: re.sub(r'\d', '8', t)
+        def _sw(sg):
+            t, _, blk = sg
+            if isinstance(blk, tuple) and short:
+                return fm.horizontalAdvance(('  ' if t else '') + '88ч')
+            return seg_w(fm, f, sg, norm)
         cells = []
         for a in act:
             cols = []
@@ -1405,9 +2019,9 @@ class Dock(QWidget):
                     if not segs and not has_bar:
                         continue
                     if segs and ci and ci['state'] and kind in ('chat', 'cache') and self.ui('cache'):   # место под самый длинный вариант «ХОД! 8:88»
-                        tw = max(fm.horizontalAdvance('ХОД! 8:88'), fm.horizontalAdvance(norm(segs[0][0]))) + sum(seg_w(fm, f, sg, norm) for sg in segs[1:])
+                        tw = max(fm.horizontalAdvance('ХОД! 8:88'), fm.horizontalAdvance(norm(segs[0][0]))) + sum(_sw(sg) for sg in segs[1:])
                     else:
-                        tw = sum(seg_w(fm, f, sg, norm) for sg in segs)
+                        tw = sum(_sw(sg) for sg in segs)
                     if segs and dot_on:
                         tw += dot + int(4 * k)
                     rh = lh + (int(5 * k) if (has_bar and bpos == 'below') else 0)
@@ -1438,14 +2052,14 @@ class Dock(QWidget):
             c['dgap'] = dgap
             c['w'] = pad + ((ic + gap) if ic else 0) + wsum + (len(c['cols']) - 1) * dgap + pad + int(6 * k)   # запас справа: курсив и жирный шрифт шире расчёта
             c['h'] = max(ic, sum(c['rhs'])) + 2 * pad
-        self.cells = cells; self.rows = []; self._seps = []
+        seps = []
         if not cells:
             w, h = fm.horizontalAdvance('ИИ не запущен') + 4 * pad, lh + 2 * pad
         elif shape == 'strip':
             h = max(c['h'] for c in cells); x = 0
             for i, c in enumerate(cells):
                 if i:
-                    self._seps.append((x, pad, x, h - pad))
+                    seps.append((x, pad, x, h - pad))
                 c['rect'] = QRectF(x, 0, c['w'], h); x += c['w']
             w = x
         elif shape == 'grid':
@@ -1455,29 +2069,35 @@ class Dock(QWidget):
             for gi, g in enumerate(groups):
                 rh = max(c['h'] for c in g)
                 if gi:
-                    self._seps.append((pad, y, sum(colw[:len(groups[0])]) - pad, y))
+                    seps.append((pad, y, sum(colw[:len(groups[0])]) - pad, y))
                 x = 0
                 for j, c in enumerate(g):
                     c['rect'] = QRectF(x, y, colw[j], rh); x += colw[j]
                 y += rh
             w, h = sum(colw[:min(2, len(cells))]), y
             if len(cells) > 1:
-                self._seps.append((colw[0], pad, colw[0], h - pad))
+                seps.append((colw[0], pad, colw[0], h - pad))
         else:
             w = max(c['w'] for c in cells); y = 0
             for i, c in enumerate(cells):
                 if i:
-                    self._seps.append((pad, y, w - pad, y))
+                    seps.append((pad, y, w - pad, y))
                 c['rect'] = QRectF(0, y, w, c['h']); y += c['h']
             h = y
+        return w, h, cells, seps
+
+    def relayout(self):
+        act = [self.st[x] for x in self.ORDER if self.st[x].running]
+        w, h, cells, seps = self.compute_layout(act)
+        self.cells = cells; self._seps = seps
         self.rows = [(c['a'], c['rect']) for c in cells]
         self.setFixedSize(int(w), int(h)); self.update()
         for d in list(self._det.values()):   # открытые подробности обновляются вместе с данными (только если что-то изменилось)
             safe_call(d.build)
-        if self._ready:   # окно видно, только пока запущен хоть один ИИ; без ИИ живёт в трее и появится само
-            want = ((bool(act) and self._active_ai()) or self._force_show or not self.cfg.get('hide_min', True)) and not self._user_hidden
+        if self._ready:
+            want = self.should_show()
             if want and not self.isVisible():
-                self.show(); self.ensure_on_screen(); self.raise_()
+                self.show(); self.ensure_on_screen(); self.raise_(); self._keep_topmost()
             elif not want and self.isVisible():
                 self.hide()
             if want != getattr(self, '_last_want', None):
@@ -1504,7 +2124,7 @@ class Dock(QWidget):
                     src = self._icon_inv
                 p.drawPixmap(int(x0), int(rc.y() + (rc.height() - ic) / 2), src.scaled(ic, ic, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
             x0 += ic + gap
-        bars = self.ui('bars'); bpos = self.ui('bar_pos'); bw = max(10, int(self.ui('bar_w') * k)); dot_on = self.ui('dot')
+        bars = self.ui('bars'); bpos = self.ui('bar_pos'); bw = max(10, int(self.ui('bar_w') * k)); dot_on = self.ui('dot'); short = self.ui('time_short')
         rhs = c['rhs']; top = rc.y() + (rc.height() - sum(rhs)) / 2
         ys = [top + sum(rhs[:i]) for i in range(len(rhs))]
         cx = x0
@@ -1520,7 +2140,11 @@ class Dock(QWidget):
                 base = ry + (lh + fm.ascent() - fm.descent()) / 2
                 for txt, tcol, blk in segs:
                     cc = adj(tcol)
-                    if isinstance(blk, tuple):   # 1.3.7: живой отсчёт до сброса, секунды мелко
+                    if isinstance(blk, tuple):   # 1.3.7: живой отсчёт до сброса, секунды мелко (или коротко 4ч)
+                        if short:
+                            mt = txt + fmt_short(blk[1])
+                            p.setPen(cc); p.drawText(int(tx), int(base), mt); tx += fm.horizontalAdvance(mt)
+                            continue
                         mn, sc = cd_parts(blk[1])
                         mt = txt + mn + ' '
                         p.setPen(cc); p.drawText(int(tx), int(base), mt); tx += fm.horizontalAdvance(mt)
@@ -1548,26 +2172,28 @@ class Dock(QWidget):
                     self.draw_bar(p, bx, by, wd, pct, adj(dcol), thk, th, bg)
             cx += col['cw'] + c['dgap']
 
-    def paintEvent(self, e):
-        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+    def draw_widget_body(self, p, w, h, cells, seps, blink_on=True, catch_mouse=False):
         f, k, fm, lh, ic, pad, gap, dot = self.metrics(); p.setFont(f)
-        th = self.theme(); blink_on = int(time.time()) % 2 == 0
+        th = self.theme()
         bg = self.cfg['bg']
         if bg != 'none':
             al = 235 if bg == 'black' else int(255 * self.cfg['bg_alpha'] / 100)
-            path = QPainterPath(); path.addRoundedRect(QRectF(0.5, 0.5, self.width() - 1, self.height() - 1), 5 * k, 5 * k)
+            path = QPainterPath(); path.addRoundedRect(QRectF(0.5, 0.5, w - 1, h - 1), 5 * k, 5 * k)
             p.fillPath(path, QColor(th['bg'][0], th['bg'][1], th['bg'][2], al)); p.setPen(QPen(QColor(th['border'][0], th['border'][1], th['border'][2], al), 1)); p.drawPath(path)
-        else:
-            p.fillRect(self.rect(), QColor(0, 0, 0, 1))   # почти невидимо, но ловит мышь
-        cells = getattr(self, 'cells', [])
+        elif catch_mouse:
+            p.fillRect(QRectF(0, 0, w, h), QColor(0, 0, 0, 1))
         if not cells:
-            p.setPen(QColor(th['grey'])); p.drawText(QRectF(0, 0, self.width(), self.height()), Qt.AlignmentFlag.AlignCenter, 'ИИ не запущен'); return
+            p.setPen(QColor(th['grey'])); p.drawText(QRectF(0, 0, w, h), Qt.AlignmentFlag.AlignCenter, 'ИИ не запущен'); return
         if bg != 'none':
             p.setPen(QPen(QColor(*th['sep']), 1))
-            for x1, y1, x2, y2 in self._seps:
+            for x1, y1, x2, y2 in seps:
                 p.drawLine(int(x1), int(y1), int(x2), int(y2))
         for c in cells:
             self.paint_cell(p, c, f, k, fm, lh, ic, pad, gap, dot, th, blink_on, bg)
+
+    def paintEvent(self, e):
+        p = QPainter(self); p.setRenderHint(QPainter.RenderHint.Antialiasing); p.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+        self.draw_widget_body(p, self.width(), self.height(), getattr(self, 'cells', []), getattr(self, '_seps', []), int(time.time()) % 2 == 0, catch_mouse=True)
 
     def mousePressEvent(self, e):
         for al in self._alarm.values():   # клик по виджету гасит писк «ХОД!»
@@ -1589,6 +2215,8 @@ class Dock(QWidget):
                 pos = e.position()
                 for a, rc in self.rows:
                     if rc.contains(pos):
+                        if a.key == 'claude' and self.login_state():
+                            self.login_click(); break
                         self.open_details(a); break
             self._drag = None
         elif e.button() == Qt.MouseButton.RightButton:
@@ -1622,7 +2250,7 @@ class Dock(QWidget):
         m.addAction('Обновить данные (если цифры не подтянулись)', self.refresh_all)
         m.addSeparator()
         m.addAction('Настройки…', lambda: Settings(self).exec())
-        hm = m.addAction('Прятать в трей, когда окна ИИ свёрнуты'); hm.setCheckable(True); hm.setChecked(self.cfg.get('hide_min', True))
+        hm = m.addAction('Прятать в трей, когда окна ИИ свёрнуты'); hm.setCheckable(True); hm.setChecked(self.cfg.get('hide_min', False))
         hm.toggled.connect(lambda on: (self.cfg.__setitem__('hide_min', bool(on)), save_cfg(self.cfg), self.relayout()))
         p = m.addAction('Подробности: держать открытыми'); p.setCheckable(True); p.setChecked(self.cfg.get('details_pin', True))
         p.toggled.connect(lambda on: (self.cfg.__setitem__('details_pin', bool(on)), save_cfg(self.cfg)))
@@ -1669,8 +2297,8 @@ class Dock(QWidget):
     def acc_claude_open(self, pr):
         """Открыть видимое окно браузера виджета, чтобы войти в нужный аккаунт claude.ai."""
         try:
-            self.engine.mods['claude'].launch_cdp_chrome(pr['port'], pr['profile'], visible=True)
-            self.notify('AIWidgetDock', 'Войдите в claude.ai в открывшемся окне. Потом закройте его: виджет подхватит аккаунт сам.')
+            self.login_open(pr)   # 1.3.11: раньше вкладка открывалась в скрытом окне, и его не было видно
+            self.notify('AIWidgetDock', 'Через несколько секунд откроется окно claude.ai. Войдите и закройте его: виджет подхватит аккаунт сам.')
         except Exception as ex:
             log('acc open: %r' % ex); self.notify('AIWidgetDock', 'Не удалось открыть браузер: %s' % ex)
 

@@ -293,6 +293,92 @@ CHROME_EXE = next((p for p in (r"C:\Program Files\Google\Chrome\Application\chro
 CHROME_UD = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Google', 'Chrome', 'User Data')
 
 
+_CDP_HOST = {}
+
+
+def cdp_base(port):
+    """Адрес браузера виджета: http://127.0.0.1:порт или http://[::1]:порт.
+    24.12.2026: если 127.0.0.1:порт в момент запуска занять нельзя, Chrome молча садится на [::1].
+    Виджет стучался только на 127.0.0.1, считал живой браузер мёртвым и показывал старые цифры."""
+    import socket
+    hosts = ['127.0.0.1', '::1']
+    if _CDP_HOST.get(port) == '::1':
+        hosts.reverse()
+    for h in hosts:
+        try:
+            with socket.create_connection((h, port), timeout=1):
+                pass
+        except OSError:
+            continue
+        if _CDP_HOST.get(port) != h:
+            _CDP_HOST[port] = h
+            log_debug(f'Claude: браузер порт {port} отвечает на {h}')
+        return f'http://[::1]:{port}' if h == '::1' else f'http://{h}:{port}'
+    raise ConnectionRefusedError(f'порт {port} не отвечает ни на 127.0.0.1, ни на ::1')
+
+
+def cdp_login_open():
+    """Открыто окно входа в аккаунт (метка моложе 15 мин): браузер и вкладки не трогаем."""
+    try:
+        return time.time() - os.path.getmtime(os.path.join(os.environ.get('TEMP', '.'), 'claude_widget_login.flag')) < 900
+    except OSError:
+        return False
+
+
+def login_profile():
+    """Профиль, в котором сейчас открыто окно входа ('' — ни в каком)."""
+    if not cdp_login_open():
+        return ''
+    try:
+        with open(os.path.join(os.environ.get('TEMP', '.'), 'claude_widget_login.flag'), encoding='utf-8') as f:
+            return f.read().strip()
+    except OSError:
+        return ''
+
+
+def claude_tabs(tabs):
+    """Вкладки claude.ai в постоянном порядке, чтобы оба виджета выбирали одну и ту же."""
+    return sorted((t for t in tabs if t.get('type') == 'page' and t.get('url', '').startswith('https://claude.ai')),
+                  key=lambda t: t.get('id', ''))
+
+
+def widget_browser_running(profile):
+    """Работает ли Chrome с профилем виджета (даже если его порт молчит)."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    for p in psutil.process_iter(['name', 'cmdline']):
+        try:
+            if (p.info['name'] or '').lower() != 'chrome.exe':
+                continue
+            args = p.info['cmdline'] or []
+            if any(a.startswith('--type=') for a in args):
+                continue
+            udd = next((a.split('=', 1)[1].strip('"') for a in args if a.startswith('--user-data-dir=')), '')
+            if os.path.basename(udd.rstrip('\\/')) == profile:
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def heal_allowed(port, every=300):
+    """Общий замок двух виджетов: браузер перезапускает только один и не чаще раза в 5 минут."""
+    p = os.path.join(os.environ.get('TEMP', '.'), f'claude_widget_heal_{port}.flag')
+    try:
+        if time.time() - os.path.getmtime(p) < every:
+            return False
+    except OSError:
+        pass
+    try:
+        with open(p, 'w') as f:
+            f.write(str(time.time()))
+    except OSError:
+        pass
+    return True
+
+
 def load_cdp_profiles():
     """Список браузеров виджета: [{'port': 9222, 'profile': 'ClaudeWidget'}, ...]."""
     try:
@@ -311,15 +397,104 @@ def save_cdp_profiles(lst):
         json.dump(lst, f, ensure_ascii=False, indent=1)
 
 
-def launch_cdp_chrome(port, profile, visible=False):
+def launch_cdp_chrome(port, profile, visible=False, url='https://claude.ai/new'):
     pos = '--window-position=120,80' if visible else '--window-position=-32000,-32000'
     subprocess.Popen([CHROME_EXE, f'--user-data-dir={os.path.join(CHROME_UD, profile)}', '--profile-directory=Default',
                       f'--remote-debugging-port={port}', '--remote-allow-origins=*', '--no-first-run',
-                      '--no-default-browser-check', pos, '--window-size=560,800', 'https://claude.ai/new'],
+                      '--no-default-browser-check', pos, '--window-size=560,800', url],
                      creationflags=subprocess.CREATE_NO_WINDOW)
 
 
 _CDP_RELOAD_AT = {}
+
+
+def close_widget_browser(port, profile):
+    """Мягко закрыть браузер виджета и добить остатки (вход сохраняется)."""
+    import websocket as _ws
+    try:
+        v = json.loads(urllib.request.urlopen(f'{cdp_base(port)}/json/version', timeout=3).read())
+        c = _ws.create_connection(v['webSocketDebuggerUrl'], timeout=5)
+        try:
+            c.send(json.dumps({'id': 1, 'method': 'Browser.close'}))
+            c.recv()
+        finally:
+            c.close()
+    except Exception:
+        pass
+    time.sleep(3)
+    ps = ("Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+          "Where-Object { $_.CommandLine -match 'User Data\\\\%s(\"| )' } | "
+          "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }") % re.escape(profile)
+    try:
+        subprocess.run(['powershell.exe', '-NoProfile', '-Command', ps], timeout=30,
+                       creationflags=subprocess.CREATE_NO_WINDOW)
+    except Exception:
+        pass
+    time.sleep(1)
+
+
+def restart_widget_browser(port, profile):
+    """Хилер: закрыть скрытый браузер виджета и поднять заново."""
+    close_widget_browser(port, profile)
+    launch_cdp_chrome(port, profile)
+
+
+def login_flag_set(profile):
+    try:
+        with open(os.path.join(os.environ.get('TEMP', '.'), 'claude_widget_login.flag'), 'w', encoding='utf-8') as f:
+            f.write(profile)
+    except OSError:
+        pass
+
+
+def login_flag_clear():
+    try:
+        os.remove(os.path.join(os.environ.get('TEMP', '.'), 'claude_widget_login.flag'))
+    except OSError:
+        pass
+
+
+def open_login_window(port, profile):
+    """Видимое окно входа. Скрытый браузер этого профиля сначала закрываем: иначе Chrome добавил бы вкладку
+    в невидимое окно и человек ничего бы не увидел."""
+    login_flag_set(profile)
+    lst = load_cdp_profiles()
+    if not any(x['profile'] == profile for x in lst):
+        save_cdp_profiles(lst + [{'port': port, 'profile': profile}])
+    if widget_browser_running(profile):
+        close_widget_browser(port, profile)
+    login_flag_set(profile)
+    launch_cdp_chrome(port, profile, visible=True, url='https://claude.ai/login')
+    log_debug(f'Claude: открыто окно входа порт {port}, профиль {profile}')
+
+
+def _accounts_file():
+    return os.path.join(os.path.dirname(ANCHORS_FILE), 'accounts.json')
+
+
+def account_name(org):
+    """Почта аккаунта, если виджет его уже видел: чтобы подсказать, куда входить."""
+    try:
+        with open(_accounts_file(), encoding='utf-8') as f:
+            return json.load(f).get(org or '', '')
+    except Exception:
+        return ''
+
+
+def remember_account(org, name):
+    try:
+        if not org or not name or account_name(org) == name:
+            return
+        try:
+            with open(_accounts_file(), encoding='utf-8') as f:
+                d = json.load(f)
+        except Exception:
+            d = {}
+        d[org] = name
+        with open(_accounts_file(), 'w', encoding='utf-8') as f:
+            json.dump(d, f, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def cdp_reload_tab(port):
@@ -329,8 +504,8 @@ def cdp_reload_tab(port):
         return False
     _CDP_RELOAD_AT[port] = time.time()
     try:
-        tabs = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}/json', timeout=2).read())
-        tab = next((t for t in tabs if t.get('type') == 'page' and t.get('url', '').startswith('https://claude.ai')), None)
+        tabs = json.loads(urllib.request.urlopen(f'{cdp_base(port)}/json', timeout=5).read())
+        tab = next(iter(claude_tabs(tabs)), None)
         if not tab:
             return False
         c = _ws.create_connection(tab['webSocketDebuggerUrl'], timeout=5)
@@ -360,10 +535,20 @@ def cdp_fetch_json(port, path, timeout=8):
 def _cdp_fetch_once(port, path, timeout=8):
     """Запрос к claude.ai изнутри браузера виджета — свои куки и Cloudflare-допуск, без 403."""
     import websocket as _ws
-    tabs = json.loads(urllib.request.urlopen(f'http://127.0.0.1:{port}/json', timeout=2).read())
-    tab = next((t for t in tabs if t.get('type') == 'page' and t.get('url', '').startswith('https://claude.ai')), None)
+    base = cdp_base(port)
+    tabs = json.loads(urllib.request.urlopen(f'{base}/json', timeout=5).read())
+    own = claude_tabs(tabs)
+    tab = own[0] if own else None
+    junk = [t for t in tabs if t.get('type') == 'page' and t.get('url', '') in ('', 'about:blank')]
+    if not cdp_login_open():   # лишние одинаковые вкладки «новый чат» копились сотнями и вешали браузер
+        junk += [t for t in own[1:] if t.get('url', '').rstrip('/') in ('https://claude.ai', 'https://claude.ai/new')]
+    for t in junk[:50]:
+        try:
+            urllib.request.urlopen(f"{base}/json/close/{t['id']}", timeout=2).read()
+        except Exception:
+            break
     if not tab:
-        rq = urllib.request.Request(f'http://127.0.0.1:{port}/json/new?https://claude.ai/new', method='PUT')
+        rq = urllib.request.Request(f'{base}/json/new?https://claude.ai/new', method='PUT')
         tab = json.loads(urllib.request.urlopen(rq, timeout=4).read())
         time.sleep(4)
     c = _ws.create_connection(tab['webSocketDebuggerUrl'], timeout=timeout)
@@ -544,23 +729,107 @@ class ClaudeSyncWorker(QThread):
         self.context_path = ''
         self.context_auto = True
         self._last_context_check = 0.0
+        self.login_state = None
+
+    def update_login_state(self):
+        """Понять, почему нет данных. self.login_state: None — всё в порядке; kind='login' — нужен вход;
+        kind='repair' — вход есть, но данные не приходят (браузер завис)."""
+        now = time.time()
+        if now - getattr(self, '_ls_at', 0) < 3 or not self.cdp_diag:
+            return
+        self._ls_at = now
+        prs = load_cdp_profiles()
+        want = desktop_active_org()
+        cdp = [s for s in self.all_sessions if s.get('port')]
+        mine = [s for s in self.all_sessions if s['session_key'] == self.selected_session_key] \
+            or [s for s in self.all_sessions if not want or s.get('org_id') == want]
+        st = None
+        if mine:
+            s = max(mine, key=lambda x: x.get('_usage_at', 0))
+            pr = next((x for x in prs if x['port'] == s.get('port')), None)
+            since = max(s.get('_usage_at', 0), s.setdefault('_born', now))
+            if pr and now - since > 300:   # вход есть, а цифр нет больше 5 минут
+                tried = getattr(self, '_repaired', {}).get(pr['port'], 0)
+                kind = 'login' if tried and now - tried > 240 else 'repair'   # перезапуск не помог: показать окно человеку
+                self._rep_since = getattr(self, '_rep_since', 0) or now
+                if now - self._rep_since >= 30 or kind == 'login':   # после сна ПК не пугаем раньше времени
+                    st = {'kind': kind, 'port': pr['port'], 'profile': pr['profile']}
+            else:
+                self._rep_since = 0
+        else:
+            used = {s['port'] for s in cdp}
+            free = next((x for x in prs if x['port'] not in used), None)
+            wait = 45
+            if free is None:
+                if len(prs) < 3:
+                    names = {x['profile'] for x in prs}
+                    n = next(i for i in range(2, 9) if 'ClaudeWidget%d' % i not in names)
+                    port = 9230 if all(x['port'] != 9230 for x in prs) else 9246
+                    free = {'port': port, 'profile': 'ClaudeWidget%d' % n}
+                else:
+                    free = prs[-1]   # больше трёх браузеров не заводим: выйти и войти в последнем
+            elif free['port'] in getattr(self, '_raw_ports', ()):
+                wait = 240   # вход записан, но claude.ai не ответил: возможно, временный сбой
+            elif login_profile() != free['profile']:
+                try:
+                    cdp_base(free['port'])
+                except OSError:
+                    wait = 240   # браузер ещё поднимается, его чинит ensure_bridge
+            if not getattr(self, '_ls_since', 0):
+                self._ls_since = now
+            if now - self._ls_since >= wait:
+                st = {'kind': 'login', 'port': free['port'], 'profile': free['profile']}
+        if mine:
+            self._ls_since = 0
+        if st:
+            st['email'] = account_name(want)
+            st['others'] = {s['port']: s.get('email') or '' for s in cdp if s.get('org_id') != want}
+            if self.login_state is None:
+                log_debug(f"Claude: данных нет, нужен клик: {st['kind']}, порт {st['port']}")
+        elif self.login_state is not None:
+            log_debug('Claude: данные снова приходят')
+        self.login_state = st
+
+    def repair(self):
+        """Кнопка «починить»: перезапустить браузер, в котором вход есть, а ответа нет."""
+        st = self.login_state
+        if not st:
+            return
+        self._repaired = getattr(self, '_repaired', {})
+        self._repaired[st['port']] = time.time()
+        restart_widget_browser(st['port'], st['profile'])
+        time.sleep(6)
+        self.force_refresh = True
 
     def ensure_bridge(self):
         """Поднимает упавшие браузеры виджета (скрыто, без смены профиля)."""
-        import socket
         if not hasattr(self, '_bridge_t'):
             self._bridge_t = {}
+            self._bridge_dead = {}
         for pr in load_cdp_profiles():
             port = pr['port']
+            if login_profile() == pr['profile']:
+                continue   # человек входит в аккаунт в видимом окне: скрытую копию не поднимаем
             try:
-                with socket.create_connection(('127.0.0.1', port), timeout=0.5):
-                    continue
+                cdp_base(port)
+                self._bridge_dead.pop(port, None)
+                continue
             except OSError:
                 pass
             if time.time() - self._bridge_t.get(port, 0) < 120:
                 continue
-            self._bridge_t[port] = time.time()
             try:
+                if widget_browser_running(pr['profile']):
+                    # Браузер жив, а порт молчит. Повторный запуск лишь добавлял пустую вкладку (так их накопились сотни),
+                    # поэтому ждём 2 минуты и перезапускаем браузер целиком.
+                    dead = self._bridge_dead.setdefault(port, time.time())
+                    if time.time() - dead >= 120 and not cdp_login_open() and heal_allowed(port):
+                        self._bridge_dead.pop(port, None)
+                        self._bridge_t[port] = time.time()
+                        log_debug(f'Claude: порт {port} молчит, перезапускаю браузер виджета')
+                        restart_widget_browser(port, pr['profile'])
+                    continue
+                self._bridge_t[port] = time.time()
                 launch_cdp_chrome(port, pr['profile'])
                 log_debug(f'Claude: запущен браузер виджета порт {port}')
             except Exception as exc:
@@ -607,6 +876,7 @@ class ClaudeSyncWorker(QThread):
                 last_scan_time = now
                 self.ensure_bridge()
                 found_raw = self.find_all_sessions()
+                self._raw_ports = {r.get('port') for r in found_raw if r.get('port')}
                 
                 # Обновим наш список сессий
                 new_sessions = []
@@ -620,6 +890,11 @@ class ClaudeSyncWorker(QThread):
                             s['cf_clearance'] = raw.get('cf_clearance', '')
                             still_exists = True
                             break
+                    if still_exists:
+                        s['_seen_at'] = time.time()
+                    elif (s.get('port') and time.time() - s.get('_seen_at', 0) < 300
+                          and not any(r.get('port') == s['port'] for r in found_raw)):
+                        still_exists = True   # разовый сбой чтения браузера: аккаунт не выбрасываем 5 минут
                     if still_exists:
                         new_sessions.append(s)
                         seen_keys.add(s['session_key'])
@@ -640,9 +915,11 @@ class ClaudeSyncWorker(QThread):
                                 'org_id': org_id,
                                 'email': email,
                                 'utilization': 0.0,
-                                'last_fetch': 0.0
+                                'last_fetch': 0.0,
+                                '_seen_at': time.time()
                             })
                             seen_keys.add(sk)
+                            remember_account(org_id, email)
                 
                 self.all_sessions = new_sessions
                 # Отправляем обновленный список в UI
@@ -677,6 +954,8 @@ class ClaudeSyncWorker(QThread):
                             s['_prev_usage'] = (util, wk)
                             s['utilization'] = util
                             s['last_error'] = ''
+                            s['_fails'] = 0
+                            s['_usage_at'] = time.time()
                             if is_active:
                                 self.error_status.emit('')
 
@@ -712,7 +991,16 @@ class ClaudeSyncWorker(QThread):
                         if is_active:
                             self.error_status.emit(s['last_error'])
                         s['last_fetch'] = time.time() - (interval - 15)
+                        s['_fails'] = s.get('_fails', 0) + 1
+                        if s['_fails'] >= 3 and s.get('port') and not cdp_login_open() and heal_allowed(s['port']):
+                            s['_fails'] = 0
+                            _pr = next((x for x in load_cdp_profiles() if x['port'] == s['port']), None)
+                            if _pr:
+                                log_debug(f"Claude: порт {s['port']} не отвечает 3 раза подряд, перезапускаю браузер виджета")
+                                restart_widget_browser(_pr['port'], _pr['profile'])
             
+            self.update_login_state()
+
             # 3. Автовыбор или применение ручного выбора активной сессии
             active_session = None
             search_pool = self.all_sessions
@@ -762,18 +1050,8 @@ class ClaudeSyncWorker(QThread):
                             _f = None   # 1.3.5: не показываем угаданный сброс 5ч
                         _iso = lambda t: datetime.fromtimestamp(t, timezone.utc).isoformat() if t else ''
                         self.usage_fetched.emit({'five_hour': {'utilization': d_u.get('fh', 0), 'resets_at': _iso(_f)},
-                                                 'seven_day': {'utilization': d_u.get('sd', 0), 'resets_at': _iso(_w)}, '_file': True, '_ts': d_t})
+                                                 'seven_day': {'utilization': d_u.get('sd', 0), 'resets_at': _iso(_w)}, '_file': True, '_ts': d_t, '_five_unknown': time.time() - d_t > 300})
                         self.error_status.emit('~' + time.strftime('%H:%M', time.localtime(d_t)))
-                        if getattr(self, '_login_asked', None) != d_org:
-                            self._login_asked = d_org
-                            used = {s.get('port') for s in self.all_sessions}
-                            prs = load_cdp_profiles()
-                            free = next((x for x in prs if x['port'] not in used), None)
-                            if not free:
-                                free = {'port': 9222 + 8 * len(prs) + 8, 'profile': 'ClaudeWidget%d' % (len(prs) + 1)}
-                                save_cdp_profiles(prs + [free])
-                            log_debug(f'Claude: аккаунт Desktop {d_org[:8]} без входа -> окно входа {free}')
-                            self.need_login.emit(free['profile'])
                     if self._report_pending and last_scan_time:
                         self._report_pending = False
                         self.diag_report.emit(self._build_report(None))
@@ -939,11 +1217,12 @@ class ClaudeSyncWorker(QThread):
         cdp_ports = list(own)
         for port in cdp_ports:
             try:
+                base = cdp_base(port)
                 # Защита: порт должен держать именно браузер виджета, а не чужой Chrome (WhatsApp и т.п.)
                 try:
                     import psutil as _ps
                     pid = next((c.pid for c in _ps.net_connections('tcp')
-                                if c.status == 'LISTEN' and c.laddr.port == port), None)
+                                if c.status == 'LISTEN' and c.laddr.port == port and c.laddr.ip in (_CDP_HOST.get(port), '0.0.0.0', '::')), None)
                     if pid:
                         args = _ps.Process(pid).cmdline()
                         udd = next((a.split('=', 1)[1].strip('"') for a in args if a.startswith('--user-data-dir=')), '')
@@ -951,11 +1230,12 @@ class ClaudeSyncWorker(QThread):
                             who = os.path.basename(udd) or (args[0] if args else '?')
                             diag.append(f'порт {port}: ЗАНЯТ ЧУЖОЙ программой ({who}) — пропускаю')
                             log_debug(f'Claude: порт {port} занят чужим процессом {pid} ({who})')
+                            _CDP_HOST[port] = '::1' if _CDP_HOST.get(port) == '127.0.0.1' else '127.0.0.1'   # в следующий раз пробуем второй адрес
                             continue
                 except ImportError:
                     pass
                 # Получаем список вкладок/страниц
-                with _ur.urlopen(f'http://127.0.0.1:{port}/json', timeout=2) as r:
+                with _ur.urlopen(f'{base}/json', timeout=5) as r:
                     tabs = _json.loads(r.read().decode())
                 # Ищем вкладку с claude.ai или берём первую
                 ws_url = None
@@ -975,7 +1255,7 @@ class ClaudeSyncWorker(QThread):
                 if not ws_url:
                     # Пробуем /json/version для браузерного WebSocket
                     try:
-                        with _ur.urlopen(f'http://127.0.0.1:{port}/json/version', timeout=2) as r:
+                        with _ur.urlopen(f'{base}/json/version', timeout=2) as r:
                             ver = _json.loads(r.read().decode())
                             ws_url = ver.get('webSocketDebuggerUrl')
                     except Exception:
